@@ -20,6 +20,30 @@ export const SESSION_EXPIRED = "rankboard:session-expired";
 // and back in fixed it. One guard here covers every screen.
 let notified = false;
 
+/**
+ * Endpoints where a 401 means "that credential is wrong", not "your token is
+ * dead" — so they must never clear the session.
+ *
+ * The server now returns 400/409 for a wrong 2FA code, a replayed code, a bad
+ * backup code and a stale emailed OTP, so none of these should 401 at all. This
+ * is the second line of defence, because the failure mode is so bad: one
+ * mistyped digit used to sign the user out, bounce them to the email/password
+ * screen and tell them their session had expired — and the real "that code
+ * isn't right" message never rendered, because the 2FA view unmounted first.
+ *
+ * These are the LOGIN-TIME credential checks only — /auth/login and the two
+ * second-factor endpoints a user reaches while holding a short-lived *pending*
+ * token (/auth/2fa/verify and /auth/2fa/verify-backup). Each is a judgement
+ * about a credential the user just typed; the token is irrelevant to it.
+ *
+ * Deliberately NOT /auth/2fa/* wholesale. The enrollment endpoints
+ * (/auth/2fa/enroll, /auth/2fa/enroll/confirm, and the email-verify steps) are
+ * called by an already-signed-in user holding a FULL token, so a 401 there is a
+ * genuinely expired session that must still sign them out — matching the whole
+ * subtree swallowed that and left them stuck on the setup screen.
+ */
+const CREDENTIAL_CHECK = /^\/auth\/(login|2fa\/verify|2fa\/verify-backup)$/;
+
 function onUnauthorised() {
   // Guarded: a screen firing six parallel requests would otherwise dispatch six
   // events and stack six toasts for one expiry.
@@ -56,7 +80,10 @@ export async function api(path, { method = "GET", body } = {}) {
   const data = await res.json().catch(() => ({}));
 
   if (res.status === 401) {
-    onUnauthorised();
+    // A 401 from a credential check is about what the user just typed, not
+    // about their token — see CREDENTIAL_CHECK above. Surface the server's own
+    // message and leave the session alone.
+    if (!CREDENTIAL_CHECK.test(path)) onUnauthorised();
     const err = new Error(data.error || "Your session has expired — please sign in again.");
     err.status = 401;
     throw err;

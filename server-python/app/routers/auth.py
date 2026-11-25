@@ -271,11 +271,21 @@ def twofa_verify(
     ).fetchone()
     if row is None or not row["totp_enabled"] or not row["totp_secret"]:
         raise HTTPException(400, "Set up two-step verification first.")
+    # 409/400, NOT 401. The client treats a 401 as "your token is no longer
+    # valid" and signs the user out (api.js clears the token and dispatches
+    # SESSION_EXPIRED). These two are judgements about the *code*, not the
+    # token — the caller's session is perfectly good. Returning 401 here meant
+    # one mistyped digit logged the user out and bounced them back to the email
+    # and password screen with "your session expired", and the real message was
+    # never rendered because the 2FA view had already unmounted.
+    #
+    # /2fa/enroll/confirm has always used 400 for exactly this condition, which
+    # is why enrolling worked and only *using* 2FA broke.
     if throttle.code_replayed(user["id"], body.code):
-        raise HTTPException(401, "That code was already used — wait for a new one.")
+        raise HTTPException(409, "That code was already used — wait for a new one.")
     if not totp.verify(row["totp_secret"], body.code):
         throttle.twofa_failed(user["id"])
-        raise HTTPException(401, "That code isn't right. Try again.")
+        raise HTTPException(400, "That code isn't right. Try again.")
     throttle.mark_code_consumed(user["id"], body.code)
     throttle.twofa_ok(user["id"])
     return _advance(user, db)
@@ -307,7 +317,9 @@ def twofa_verify_backup(
             throttle.twofa_ok(user["id"])
             return _advance(user, db, extra={"backupRemaining": len(rows) - 1})
     throttle.twofa_failed(user["id"])
-    raise HTTPException(401, "That backup code isn't valid.")
+    # 400 for the same reason as /2fa/verify above: a wrong backup code is not
+    # an invalid session.
+    raise HTTPException(400, "That backup code isn't valid.")
 
 
 @router.get("/config")
@@ -363,15 +375,18 @@ def password_change(
         if row is None:
             raise HTTPException(400, "Request a code first.")
         now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+        # 400, not 401 — see the note in /2fa/verify. The emailed code expiring
+        # says nothing about the caller's session, and a 401 here signed the user
+        # out mid-password-change.
         if now > row["expires_at"]:
             db.execute("DELETE FROM password_otp WHERE user_id = ?", (user["id"],))
-            raise HTTPException(401, "That code has expired — request a new one.")
+            raise HTTPException(400, "That code has expired — request a new one.")
         if row["attempts"] >= EMAIL_CODE_MAX_ATTEMPTS:
             db.execute("DELETE FROM password_otp WHERE user_id = ?", (user["id"],))
             raise HTTPException(429, "Too many attempts — request a new code.")
         if not twofa.check_code(body.code, row["code_hash"]):
             db.execute("UPDATE password_otp SET attempts = attempts + 1 WHERE user_id = ?", (user["id"],))
-            raise HTTPException(401, "That code isn't right. Try again.")
+            raise HTTPException(400, "That code isn't right. Try again.")
     new_hash = bcrypt.hashpw(body.newPassword.encode(), bcrypt.gensalt()).decode()
     db.execute(
         # token_version bump ends every other session: see security.create_token.
@@ -421,7 +436,13 @@ def forgot_password_reset(body: ForgotResetIn, db: sqlite3.Connection = Depends(
         raise HTTPException(400, "Password is too long (72 bytes max).")
     email = body.email.strip().lower()
     user = db.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
-    invalid = HTTPException(401, "That code isn't right or has expired.")
+    # 400, not 401. This endpoint is unauthenticated — there is no session to be
+    # expired — but a 401 still made the client clear its (absent) token and show
+    # "your session expired" on the forgot-password screen, which is nonsense to
+    # a user who was never signed in. Deliberately one shared exception for every
+    # failure below, so a wrong code, an unknown address and an expired code are
+    # indistinguishable and the endpoint can't be used to enumerate accounts.
+    invalid = HTTPException(400, "That code isn't right or has expired.")
     if user is None:
         raise invalid
     row = db.execute(

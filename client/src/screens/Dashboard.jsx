@@ -430,8 +430,14 @@ const METRICS = {
   "Active Users": "activeUsers",
   "New Users": "newUsers",
   "Total Users": "totalUsers",
-  // Derived server-side as totalUsers - newUsers; GA4 has no such metric of its
-  // own, and that subtraction is how GA4's own UI defines "returning".
+  // GA4 has no "returning users" metric. The server gets it from a separate
+  // query that breaks activeUsers down by the `newVsReturning` dimension and
+  // reads the returning bucket.
+  //
+  // It is NOT totalUsers - newUsers, whatever this comment used to claim.
+  // Someone who is both new and returning inside the window lands in both
+  // buckets, so that subtraction undercounts badly — analytics_provider has a
+  // real example where it gives 43 against an actual 254.
   "Returning Users": "returningUsers",
   "Sessions": "sessions",
   "Engaged Sessions": "engagedSessions",
@@ -541,7 +547,7 @@ const DEMOGRAPHICS_NAMES = new Set(
 
 const RANGE_PRESETS = [
   { days: 7, label: "Last 7 days" },
-  { days: 28, label: "Last 28 days" },
+  { days: 30, label: "Last 30 days" },
   { days: 90, label: "Last 90 days" },
 ];
 
@@ -689,7 +695,23 @@ function TrafficTool({ project, view }) {
       active,
       total,
       fresh,
-      returning: rows.map((_, i) => Math.max(0, active[i] - fresh[i])),
+      // No `returning` series.
+      //
+      // It used to be `activeUsers - newUsers`, which analytics_provider
+      // documents as invalid and demonstrates with a real example: total 4,817,
+      // new 4,774, actual returning 254 — the subtraction gives 43. GA4 counts a
+      // user who was both new and returning within the window in both buckets,
+      // so the difference is not the returning count and is wrong by an amount
+      // that grows with traffic.
+      //
+      // The headline number on that card uses the server's newVsReturning query,
+      // which is correct. The sparkline underneath was plotting a different and
+      // wrong series, so on a high-new-user site the chart sat near zero while
+      // the number above it read in the hundreds.
+      //
+      // There is no per-day returning series available — newVsReturning is
+      // fetched once for the whole window, not per date — so the honest move is
+      // to draw no sparkline rather than a fabricated one.
     };
   }, [data]);
 
@@ -849,13 +871,25 @@ function TrafficTool({ project, view }) {
                 // arrays in the render body handed <Stat> a new `spark` array
                 // every render, which forced all three Sparklines to recompute
                 // their min/max and rebuild their SVG paths on any state change.
-                const { total, fresh, returning } = sparkSeries;
+                const { total, fresh } = sparkSeries;
+                // `returningUsers` is null when the query behind it failed —
+                // quota, auth or transport. It is NOT zero, and the provider
+                // goes to real trouble to keep those apart ("callers should show
+                // None as absent, not as zero"). `?? 0` threw that away and
+                // printed a transient failure as the measured fact "0 returning
+                // users". An em dash is the same thing the table cells already
+                // render for a missing value.
+                const returningUsers = data.summary?.returningUsers;
                 return (
                   <div className="space-y-6 mb-6">
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4">
                       <Stat label="Total users" value={(data.summary?.totalUsers ?? 0).toLocaleString()} icon={Users} spark={total} />
                       <Stat label="New users" value={(data.summary?.newUsers ?? 0).toLocaleString()} icon={UserPlus} spark={fresh} />
-                      <Stat label="Returning users" value={(data.summary?.returningUsers ?? 0).toLocaleString()} icon={UserCheck} spark={returning} />
+                      <Stat
+                        label="Returning users"
+                        value={returningUsers == null ? "—" : returningUsers.toLocaleString()}
+                        icon={UserCheck}
+                      />
                       <Stat label="Avg. engagement time" value={formatEngagement(data.summary?.avgEngagementSeconds)} icon={Clock} />
                     </div>
                     <TrafficTrendChart byDate={data.byDate || { rows: [] }} />
@@ -1405,7 +1439,22 @@ function ReportResult({ report, onDrill }) {
       value: Number(r.metrics?.[firstMetric]) || 0,
     }));
 
-    const donutTotal = rows.reduce((s, r) => s + (Number(r.metrics?.[firstMetric]) || 0), 0);
+    // Prefer GA4's own total for the metric over summing the rows.
+    //
+    // Two reasons the row sum is wrong. The rows are capped (limit 250), so on a
+    // wide dimension the sum is of a truncated list and every slice reads as a
+    // larger share than it is. And user-scoped metrics are not additive across a
+    // dimension at all — one person who visits from two countries is counted in
+    // both rows, so the rows sum to more than the real total and the
+    // percentages understate.
+    //
+    // `totals[firstMetric]` is the `metric_aggregations=[TOTAL]` figure the
+    // request already asks for and the table footer already uses. It is
+    // de-duplicated and untruncated. The row sum stays as the fallback for a
+    // cached response from before totals were returned.
+    const rowSum = rows.reduce((s, r) => s + (Number(r.metrics?.[firstMetric]) || 0), 0);
+    const reportedTotal = Number(totals?.[firstMetric]);
+    const donutTotal = Number.isFinite(reportedTotal) && reportedTotal > 0 ? reportedTotal : rowSum;
     const donutTop = rows.slice(0, 6).map((r) => ({ name: joinDims(r.dims), value: Number(r.metrics?.[firstMetric]) || 0 }));
     const donutRest = rows.slice(6).reduce((s, r) => s + (Number(r.metrics?.[firstMetric]) || 0), 0);
     const donutData = donutRest > 0 ? [...donutTop, { name: "Other", value: donutRest }] : donutTop;
@@ -1416,7 +1465,12 @@ function ReportResult({ report, onDrill }) {
       .map((d) => ({ name: single === "date" ? formatGADate(d.raw) : d.raw, value: d.value }));
 
     return { chartData, donutTotal, donutData, lineData };
-  }, [rows, firstMetric, single]);
+    // `totals` is read for donutTotal, so it belongs in the deps. It is a stable
+    // reference while `report` is unchanged; the `|| {}` fallback only makes a
+    // fresh object when totals is absent, and in that case reportedTotal is NaN
+    // and donutTotal falls back to rowSum regardless — so a redundant recompute
+    // there is harmless and produces the same result.
+  }, [rows, totals, firstMetric, single]);
 
   const colCount = dims.length + mets.length;
 
@@ -1787,8 +1841,32 @@ function SearchConsoleTool({ project }) {
               </span>
             </div>
 
+            {/*
+              Labelled with the window the SERVER queried (`data.range`), not the
+              one this component guessed.
+
+              For a preset the two are different: the dates above are built in the
+              browser's timezone ending yesterday, and the server replaces them
+              with a Pacific-time window ending at the last date Search Console
+              actually has data for. The label used to show the guess, so the card
+              announced a range two days wider than the figures beneath it — and
+              neither matched what GSC's own UI showed for the same preset.
+
+              Falls back to the local range only before the first response lands.
+            */}
             <p className="text-xs text-stone-400 mt-3">
-              Showing <span className="font-medium text-stone-600">{formatRangeLabel(range.start, range.end)}</span>
+              Showing{" "}
+              <span className="font-medium text-stone-600">
+                {formatRangeLabel(
+                  data?.range?.start ?? range.start,
+                  data?.range?.end ?? range.end,
+                )}
+              </span>
+              {data?.range?.end && data.range.end !== range.end && (
+                <span className="ml-1 text-stone-400">
+                  — Search Console's most recent complete data
+                </span>
+              )}
             </p>
           </div>
 

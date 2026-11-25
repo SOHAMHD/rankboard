@@ -30,6 +30,7 @@ from ..services.analytics_provider import (
 from ..services.search_console_provider import (
     default_range as sc_default_range,
     get_search_console,
+    gsc_today,
     list_sites,
     query_performance,
 )
@@ -177,6 +178,24 @@ def _clamp_to_today(value: str | None) -> str | None:
     if not value or not _YMD_RE.match(value):
         return value
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    return today if value > today else value
+
+
+def _clamp_to_gsc_today(value: str | None) -> str | None:
+    """As `_clamp_to_today`, but against Search Console's calendar.
+
+    Clamping GSC dates to UTC was wrong in both directions. The viewer picks a
+    date in their own timezone, and Search Console reports in Pacific — UTC is
+    neither. For a viewer in IST, between midnight and 05:30 local their "today"
+    is already tomorrow in UTC, so a range ending today was silently trimmed by a
+    day and the figures quietly disagreed with the dates on screen.
+
+    Pacific is the right ceiling because it is the calendar the data is bucketed
+    by: no amount of local midnight makes a Pacific day exist sooner.
+    """
+    if not value or not _YMD_RE.match(value):
+        return value
+    today = gsc_today().isoformat()
     return today if value > today else value
 
 
@@ -374,17 +393,24 @@ def project_search_console_performance(
     # Clamped for the same reason the GA4 range is: a custom window running into
     # next month asks for days that cannot exist, and comes back looking like a
     # broken integration rather than an impossible question.
-    end = _clamp_to_today(body.end)
-    start = _clamp_to_today(body.start)
+    site_url = project["gsc_site_url"]
+
+    # Clamped against Search Console's own calendar, not the server's. The viewer
+    # picks dates in their local timezone; clamping those to UTC "today" trimmed a
+    # day off any range ending today for anyone east of UTC — the whole of India
+    # and Australia, between midnight and 05:30 / 10:00 local.
+    end = _clamp_to_gsc_today(body.end)
+    start = _clamp_to_gsc_today(body.start)
     preset_days = getattr(body, "preset", None)
+    # site_url is passed so the window can end at the date Google actually has
+    # data for, rather than a fixed guess.
     if isinstance(preset_days, int) and 1 <= preset_days <= _MAX_PRESET_DAYS:
-        start, end = sc_default_range(preset_days)
+        start, end = sc_default_range(preset_days, site_url=site_url)
     elif not start or not end:
-        default_start, default_end = sc_default_range(28)
+        default_start, default_end = sc_default_range(28, site_url=site_url)
         end = end or default_end
         start = start or default_start
 
-    site_url = project["gsc_site_url"]
     filters = [f.model_dump() for f in body.filters]
 
     def metrics_only(row: dict) -> dict:
@@ -418,7 +444,24 @@ def project_search_console_performance(
     )
     rows = [{"key": (r["keys"] or [""])[0], **metrics_only(r)} for r in rows_data]
 
-    return {"totals": totals, "trend": trend, "rows": rows, "dimension": body.dimension}
+    # `range` is the window actually queried, echoed back so the client can label
+    # the figures with it.
+    #
+    # It used to render its own guess: the client built start/end in the BROWSER's
+    # timezone ending yesterday, and the branch above then threw those away and
+    # substituted a Pacific-time window ending at the last date GSC has data for.
+    # The card therefore announced a date range two days wider than the numbers
+    # underneath it, and neither matched what Search Console's own UI showed for
+    # "Last 28 days". Returning the resolved window removes the guess entirely —
+    # whatever the server asked Google for is what the user is told they are
+    # looking at.
+    return {
+        "totals": totals,
+        "trend": trend,
+        "rows": rows,
+        "dimension": body.dimension,
+        "range": {"start": start, "end": end},
+    }
 
 
 def normalize_domain(raw: str | None) -> str | None:

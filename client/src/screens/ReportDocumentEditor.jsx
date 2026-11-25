@@ -53,6 +53,18 @@ function newFreeTextBlock() {
   };
 }
 
+// A standalone section heading: it carries only a title, starts a new page in the
+// report, and the team adds text blocks beneath it.
+function newHeadingBlock() {
+  return {
+    id: newId("heading"),
+    type: "section_heading",
+    role: "section_heading",
+    title: "New Section",
+    editable: true,
+  };
+}
+
 function docFromNarrative(block) {
   if (block.doc && block.doc.type === "doc") return block.doc;
   const content = [];
@@ -257,6 +269,88 @@ function TargetsGridEditor({ block, onSetValue }) {
           </div>
         </div>
       ))}
+    </div>
+  );
+}
+
+// The "Wix Data" page. The section heading is the block title (edited through the
+// shared title input above, like every block), and both the column headers and the
+// cells are free text typed by a team member. Rows are capped at block.maxRows.
+function EditableTableBlock({
+  block,
+  onColumnLabel,
+  onCellChange,
+  onAddRow,
+  onRemoveRow,
+}) {
+  const columns = block.columns || [];
+  const rows = block.rows || [];
+  const maxRows = block.maxRows || 10;
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full text-sm border-collapse">
+        <thead>
+          <tr>
+            {columns.map((c) => (
+              <th key={c.key} className="py-1.5 px-2 text-left align-bottom">
+                <input
+                  type="text"
+                  value={c.label || ""}
+                  onChange={(e) => onColumnLabel(block.id, c.key, e.target.value)}
+                  placeholder="Column heading"
+                  className="w-full rounded-md border border-stone-200 bg-stone-50 px-2 py-1 text-xs font-semibold text-stone-700 focus:border-orange-400 focus:outline-none"
+                />
+              </th>
+            ))}
+            <th className="w-8" aria-label="Remove row" />
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r, i) => (
+            <tr key={i} className="align-top">
+              {columns.map((c) => (
+                <td key={c.key} className="py-1 px-2">
+                  <input
+                    type="text"
+                    value={(r.cells || {})[c.key] ?? ""}
+                    onChange={(e) => onCellChange(block.id, i, c.key, e.target.value)}
+                    className="w-full rounded-md border border-stone-200 px-2 py-1 text-sm focus:border-orange-400 focus:outline-none"
+                  />
+                </td>
+              ))}
+              <td className="py-1 px-1 text-center">
+                <IconBtn label="Remove row" onClick={() => onRemoveRow(block.id, i)} danger>
+                  <Trash2 size={14} />
+                </IconBtn>
+              </td>
+            </tr>
+          ))}
+          {rows.length === 0 && (
+            <tr>
+              <td colSpan={(columns.length || 1) + 1} className="py-3 px-2 text-center text-xs text-stone-400">
+                No rows yet — add one and fill it in.
+              </td>
+            </tr>
+          )}
+        </tbody>
+      </table>
+      <div className="mt-2 flex items-center gap-2">
+        <button
+          type="button"
+          onClick={() => onAddRow(block.id)}
+          disabled={rows.length >= maxRows}
+          className={`${BTN_GHOST} px-3 py-1.5`}
+        >
+          <Plus size={14} /> Add row
+        </button>
+        <span className="text-xs text-stone-400">
+          {rows.length} / {maxRows} rows
+        </span>
+      </div>
+      <p className="mt-1 text-xs text-stone-400">
+        Empty rows are left out of the generated report. Rename the section (heading
+        above) and the column headings as needed — your changes appear in the PDF.
+      </p>
     </div>
   );
 }
@@ -506,6 +600,51 @@ function EditableDoc({ version, blobs, canSend = false, unlockedNotice = null })
     setBlocks((bs) => bs.map((b) => (b.id === blockId ? { ...b, notes: value } : b)));
   }, []);
 
+  const setColumnLabel = useCallback((blockId, colKey, value) => {
+    setDirty(true);
+    setBlocks((bs) =>
+      bs.map((b) => {
+        if (b.id !== blockId) return b;
+        const columns = (b.columns || []).map((c) =>
+          c.key === colKey ? { ...c, label: value } : c
+        );
+        return { ...b, columns };
+      })
+    );
+  }, []);
+  const setFreeCell = useCallback((blockId, rowIndex, colKey, value) => {
+    setDirty(true);
+    setBlocks((bs) =>
+      bs.map((b) => {
+        if (b.id !== blockId) return b;
+        const rows = (b.rows || []).map((r, i) =>
+          i === rowIndex ? { ...r, cells: { ...(r.cells || {}), [colKey]: value } } : r
+        );
+        return { ...b, rows };
+      })
+    );
+  }, []);
+  const addEditableRow = useCallback((blockId) => {
+    setDirty(true);
+    setBlocks((bs) =>
+      bs.map((b) => {
+        if (b.id !== blockId) return b;
+        const max = b.maxRows || 10;
+        if ((b.rows || []).length >= max) return b;
+        const cells = Object.fromEntries((b.columns || []).map((c) => [c.key, ""]));
+        return { ...b, rows: [...(b.rows || []), { cells }] };
+      })
+    );
+  }, []);
+  const removeEditableRow = useCallback((blockId, rowIndex) => {
+    setDirty(true);
+    setBlocks((bs) =>
+      bs.map((b) =>
+        b.id === blockId ? { ...b, rows: (b.rows || []).filter((_, i) => i !== rowIndex) } : b
+      )
+    );
+  }, []);
+
   const move = (index, dir) => {
     setDirty(true);
     setBlocks((bs) => {
@@ -531,6 +670,10 @@ function EditableDoc({ version, blobs, canSend = false, unlockedNotice = null })
   const addTextEnd = () => {
     setDirty(true);
     setBlocks((bs) => [...bs, newFreeTextBlock()]);
+  };
+  const addHeadingEnd = () => {
+    setDirty(true);
+    setBlocks((bs) => [...bs, newHeadingBlock()]);
   };
   const reAddSection = (tb) => {
     setDirty(true);
@@ -622,6 +765,8 @@ function EditableDoc({ version, blobs, canSend = false, unlockedNotice = null })
               ? "Data · choose rows / move / delete"
               : isData
               ? "Data · move / delete only"
+              : block.type === "section_heading"
+              ? "Section heading · starts a new page"
               : "Editable text";
             return (
               <BlockFrame
@@ -634,17 +779,29 @@ function EditableDoc({ version, blobs, canSend = false, unlockedNotice = null })
                 onDelete={() => remove(i)}
                 onAddTextBelow={() => addTextAt(i)}
               >
-                {block.type !== "report_header" && (
+                {/* Text blocks carry no heading of their own — a heading is its own
+                    "Add section" block. Every other non-header block keeps its title. */}
+                {block.type !== "report_header" &&
+                  block.type !== "narrative" &&
+                  block.type !== "section_heading" && (
+                    <input
+                      type="text"
+                      value={block.title || ""}
+                      onChange={(e) => setBlockTitle(block.id, e.target.value)}
+                      placeholder="Section title"
+                      className="w-full mb-2 bg-transparent text-base font-bold text-stone-900 font-display border-0 border-b border-transparent hover:border-stone-200 focus:border-orange-300 focus:outline-none px-0"
+                    />
+                  )}
+                {block.type === "report_header" ? (
+                  <HeaderEditor block={block} onSetLogo={setClientLogo} />
+                ) : block.type === "section_heading" ? (
                   <input
                     type="text"
                     value={block.title || ""}
                     onChange={(e) => setBlockTitle(block.id, e.target.value)}
-                    placeholder="Section title"
-                    className="w-full mb-2 bg-transparent text-base font-bold text-stone-900 font-display border-0 border-b border-transparent hover:border-stone-200 focus:border-orange-300 focus:outline-none px-0"
+                    placeholder="Section heading"
+                    className="w-full bg-transparent text-xl font-bold text-stone-900 font-display border-0 border-b border-stone-200 focus:border-orange-400 focus:outline-none px-0 py-1"
                   />
-                )}
-                {block.type === "report_header" ? (
-                  <HeaderEditor block={block} onSetLogo={setClientLogo} />
                 ) : block.type === "narrative" ? (
                   // The tiptap instance builds its content once, on mount. When
                   // syncAchievements rewrites this block's bullets it bumps
@@ -683,6 +840,14 @@ function EditableDoc({ version, blobs, canSend = false, unlockedNotice = null })
                     block={block}
                     onSetValue={setTargetValue}
                   />
+                ) : block.type === "editable_table" ? (
+                  <EditableTableBlock
+                    block={block}
+                    onColumnLabel={setColumnLabel}
+                    onCellChange={setFreeCell}
+                    onAddRow={addEditableRow}
+                    onRemoveRow={removeEditableRow}
+                  />
                 ) : (
                   <ReadOnlyDataBlock block={block} hideTitle />
                 )}
@@ -691,37 +856,41 @@ function EditableDoc({ version, blobs, canSend = false, unlockedNotice = null })
           })}
 
           <div className="flex flex-wrap items-center gap-2 pt-1">
+            <button onClick={addHeadingEnd} className={`${BTN_GHOST} px-3 py-1.5`}>
+              <LayoutGrid size={14} /> Add section
+            </button>
             <button onClick={addTextEnd} className={`${BTN_GHOST} px-3 py-1.5`}>
               <Type size={14} /> Add text block
             </button>
-            <div className="relative">
-              <button
-                onClick={() => setAddOpen((o) => !o)}
-                disabled={missingSections.length === 0}
-                title={missingSections.length === 0 ? "All template sections are in the document." : "Re-add a removed template section"}
-                className={`${BTN_GHOST} px-3 py-1.5`}
-              >
-                <LayoutGrid size={14} /> Add section
-                <ChevronDown size={13} className="text-stone-400" />
-              </button>
-              {addOpen && missingSections.length > 0 && (
-                <div className="absolute left-0 top-full z-30 mt-1 w-64 max-h-72 overflow-auto rounded-lg border border-stone-200 bg-white shadow-xl py-1">
-                  <p className="px-3 py-1 text-[11px] font-semibold uppercase tracking-wide text-stone-400">
-                    Removed sections (rebuilt from data)
-                  </p>
-                  {missingSections.map((tb) => (
-                    <button
-                      key={tb.id}
-                      onClick={() => reAddSection(tb)}
-                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-stone-700 hover:bg-orange-50 hover:text-orange-700"
-                    >
-                      <Plus size={13} className="shrink-0 text-stone-400" />
-                      <span className="truncate">{tb.title || tb.type}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
+            {missingSections.length > 0 && (
+              <div className="relative">
+                <button
+                  onClick={() => setAddOpen((o) => !o)}
+                  title="Re-add a removed template section"
+                  className={`${BTN_GHOST} px-3 py-1.5`}
+                >
+                  <Plus size={14} /> Restore section
+                  <ChevronDown size={13} className="text-stone-400" />
+                </button>
+                {addOpen && (
+                  <div className="absolute left-0 top-full z-30 mt-1 w-64 max-h-72 overflow-auto rounded-lg border border-stone-200 bg-white shadow-xl py-1">
+                    <p className="px-3 py-1 text-[11px] font-semibold uppercase tracking-wide text-stone-400">
+                      Removed sections (rebuilt from data)
+                    </p>
+                    {missingSections.map((tb) => (
+                      <button
+                        key={tb.id}
+                        onClick={() => reAddSection(tb)}
+                        className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-stone-700 hover:bg-orange-50 hover:text-orange-700"
+                      >
+                        <Plus size={13} className="shrink-0 text-stone-400" />
+                        <span className="truncate">{tb.title || tb.type}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
 

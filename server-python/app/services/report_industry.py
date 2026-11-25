@@ -454,6 +454,49 @@ def _table_block(block):
     return table(headers, rows)
 
 
+def _editable_rows(block):
+    """Rows of the Wix Data table that a team member actually filled in.
+
+    Columns can be renamed and rows removed in the editor, so a cell is keyed by
+    its column key. A row counts as empty — and is dropped from the client PDF —
+    only when every one of the current columns is blank for it.
+    """
+    cols = (block or {}).get("columns") or []
+    out = []
+    for r in (block or {}).get("rows") or []:
+        cells = r.get("cells") or {}
+        if any(str(cells.get(c.get("key"), "") or "").strip() for c in cols):
+            out.append(cells)
+    return out
+
+
+def _editable_table_block(block):
+    cols = (block or {}).get("columns") or []
+    if not cols:
+        return ""
+    filled = _editable_rows(block)
+    if not filled:
+        return ""
+    th = "".join(f"<th>{esc(c.get('label') or '')}</th>" for c in cols)
+    body = "".join(
+        "<tr>" + "".join(f"<td>{esc(cells.get(c.get('key'), '') or '')}</td>" for c in cols) + "</tr>"
+        for cells in filled
+    )
+    return ('<table class="table table-left"><thead><tr>'
+            f'{th}</tr></thead><tbody>{body}</tbody></table>')
+
+
+def _user_heading_html(title):
+    """A team-added standalone section heading: starts a new page and uses the same
+    section-heading styling as the built-in sections, but carries no 'Section NN'
+    kicker (user sections aren't part of the fixed numbered sequence)."""
+    return (
+        '<div style="height:10px"></div>'
+        '<div style="break-before:page;height:10px"></div>'
+        f'<h2 style="margin-bottom:var(--space-4)">{esc(title)}</h2>'
+    )
+
+
 def _chart_points(block):
     return (block or {}).get("points") or []
 
@@ -600,23 +643,31 @@ def render_document(version, blobs=None, part="all") -> str:
 
     body = [section(1, "Progress Summary")]
 
+    # extras holds ready-to-emit HTML for the blocks a team member adds between the
+    # built-in sections — free-text blocks and standalone section headings. Each is
+    # grouped under the section it follows and rendered at the end of that section,
+    # in document order, so a heading and the text blocks beneath it stay together.
     extras = {}
     cur_sec = 1
     for b in content.get("blocks") or []:
         bidd = b.get("id")
         if bidd in _SECTION_OF:
             cur_sec = _SECTION_OF[bidd]
+        elif b.get("type") == "section_heading":
+            t = (b.get("title") or "").strip()
+            if t:
+                extras.setdefault(cur_sec, []).append(_user_heading_html(t))
         elif b.get("type") == "narrative" and bidd not in _SECTION_OF:
             h = _rich(b)
             if h.strip():
-                extras.setdefault(cur_sec, []).append(h)
+                extras.setdefault(cur_sec, []).append(
+                    f'<div class="narrative" style="margin-top:var(--space-3)">{h}</div>')
 
     _ex_used = set()
 
     def ex(n):
         _ex_used.add(n)
-        return "".join(f'<div class="narrative" style="margin-top:var(--space-3)">{h}</div>'
-                       for h in extras.get(n, []))
+        return "".join(extras.get(n, []))
     if maturing:
         body.append(f'<p class="caption" style="font-style:italic">{esc(maturing)}</p>')
     if _rich(g("progress-summary")):
@@ -737,6 +788,24 @@ def render_document(version, blobs=None, part="all") -> str:
         body.append(f'<div style="display:grid;grid-template-columns:1fr 1fr;gap:var(--space-6)">{cells}</div>')
         body.append(ex(5))
 
+    # Wix Data: a hand-filled table placed on its own page right after the GA4
+    # sections (2–5) and before Search Console. Its heading comes straight from the
+    # block's (editable) title and its column headers from the block's columns, so a
+    # rename in the editor is reflected here. It carries no "Section NN" kicker on
+    # purpose: the page is dropped when the team leaves it empty, so a numbered slot
+    # would leave a gap in the sequence on those reports. Rendered only when at least
+    # one row is filled, so an untouched table never reaches the client.
+    wix = g("wix-data")
+    if wix:
+        wix_table = _editable_table_block(wix)
+        if wix_table:
+            body.append(
+                '<div style="height:10px"></div>'
+                '<div style="break-before:page;height:10px"></div>'
+                f'<h2 style="margin-bottom:var(--space-4)">{esc(wix.get("title") or "Wix Data")}</h2>'
+                + wix_table
+            )
+
     gsc_grid, gsc_trend = g("gsc-overview"), g("gsc-trend")
     if gsc_grid or gsc_trend:
         body.append(section(6, "Search Console Performance", True))
@@ -804,8 +873,7 @@ def render_document(version, blobs=None, part="all") -> str:
         body.append(ex(11))
 
     leftover = "".join(
-        "".join(f'<div class="narrative" style="margin-top:var(--space-3)">{h}</div>'
-                for h in extras.get(n, []))
+        "".join(extras.get(n, []))
         for n in sorted(extras) if n not in _ex_used
     )
     if leftover:

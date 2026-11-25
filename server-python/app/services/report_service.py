@@ -55,15 +55,32 @@ def _pick_moz(db, project_id: int, period_key: str):
     ).fetchone()
 
 
-def _pick_prev_moz(db, project_id: int, moz):
+def _pick_prev_moz(db, project_id: int, moz, prev_period: str):
+    """The Moz snapshot representing the PREVIOUS MONTH's figures.
+
+    Was "the snapshot immediately before the current one" — i.e. the last Moz
+    *check*, regardless of when it happened. Moz is polled on its own cadence and
+    can be refreshed by hand, so that baseline was routinely another reading from
+    the SAME month (linking_domains and inbound_links move intra-month, which is
+    reason enough for a new row). The report then differenced the current figure
+    against a same-month reading and presented it as a month-over-month delta,
+    which is not what the report claims to show — DA deltas collapsed to ~0 and
+    link deltas showed noise instead of the real monthly change.
+
+    It now resolves the previous month the same way `_pick_moz` resolves the
+    current one: the latest snapshot captured before the report month began.
+    """
     if moz is None:
         return None
-    return db.execute(
-        f"SELECT {_MOZ_COLS} FROM moz_metrics WHERE project_id = ?"
-        " AND (fetched_at < ? OR (fetched_at = ? AND id < ?))"
-        " ORDER BY fetched_at DESC, id DESC LIMIT 1",
-        (project_id, moz["fetched_at"], moz["fetched_at"], moz["id"]),
-    ).fetchone()
+    row = _pick_moz(db, project_id, prev_period)
+    # If the report month itself had no capture, `_pick_moz` carried an older
+    # snapshot forward for the current figure, and resolving the previous month
+    # can land on that very same row. A value differenced against itself is not a
+    # month-over-month change, so report it as "no previous" (delta None) rather
+    # than a spurious zero.
+    if row is not None and row["id"] == moz["id"]:
+        return None
+    return row
 
 
 def gather(
@@ -88,7 +105,7 @@ def gather(
     prev_period = report_google.previous_period(period_key)
     prev2_period = report_google.previous_period(prev_period)
     moz = _pick_moz(db, project_id, period_key)
-    prev_moz = _pick_prev_moz(db, project_id, moz)
+    prev_moz = _pick_prev_moz(db, project_id, moz, prev_period)
 
     kw_rows = db.execute(
         "SELECT id, term FROM keywords WHERE project_id = ? ORDER BY created_at, id",
@@ -160,7 +177,10 @@ def gather(
 
     prev_period = report_google.previous_period(period_key)
     cur_range = report_google.report_window(period_key, now)
-    prev_range = report_google.month_bounds(prev_period)
+    # Length-matched to cur_range. Was month_bounds(prev_period) — the whole
+    # previous month — so a month-to-date report compared 12 days against 30 and
+    # every delta badge showed a collapse that hadn't happened.
+    prev_range = report_google.comparison_window(period_key, now)
     period_complete = report_google.period_is_complete(period_key, now)
     period_started = report_google.period_has_started(period_key, now)
     period_in_progress = period_started and not period_complete
