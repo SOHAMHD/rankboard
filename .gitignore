@@ -82,3 +82,17 @@ Thumbs.db
 
 # Agent/session scratch
 .claude/
+
+# ─────────────────────────────────────────────────────────────────────
+# Local working docs, audits & requirements
+#
+# Notes, audit reports and requirement dumps kept beside the code but not part
+# of the repo. Already-tracked docs (README.md, server-python/DEPLOY.md,
+# EOD-*.md) are unaffected — gitignore only applies to untracked files.
+# ─────────────────────────────────────────────────────────────────────
+CLAUDE.md
+*-AUDIT.md
+*-AUDIT-*.md
+SERVER-REQUIREMENTS.md
+SEO_dashboard_requirements.pdf
+*.pdf

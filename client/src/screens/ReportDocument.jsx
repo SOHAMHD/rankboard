@@ -539,6 +539,46 @@ export function TargetsGridBlock({ block, hideTitle }) {
   );
 }
 
+export function EditableTableBlock({ block, hideTitle }) {
+  const columns = block.columns || [];
+  const rows = (block.rows || []).filter((r) =>
+    columns.some((c) => String((r.cells || {})[c.key] ?? "").trim())
+  );
+  return (
+    <Card>
+      {!hideTitle && block.title ? <SectionTitle>{block.title}</SectionTitle> : null}
+      {rows.length === 0 ? (
+        <p className="text-sm text-stone-400">No data entered yet.</p>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm border-collapse">
+            <thead>
+              <tr>
+                {columns.map((c) => (
+                  <th key={c.key} className="py-2 px-2 text-left font-semibold text-stone-600 border-b border-stone-200">
+                    {c.label || ""}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r, i) => (
+                <tr key={i} className="border-b border-stone-100">
+                  {columns.map((c) => (
+                    <td key={c.key} className="py-1.5 px-2 align-top text-stone-800">
+                      {String((r.cells || {})[c.key] ?? "")}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Card>
+  );
+}
+
 export function Block({ block, blobsByName }) {
   switch (block.type) {
     case "report_header":
@@ -555,6 +595,12 @@ export function Block({ block, blobsByName }) {
       return <BacklinksBlock block={block} />;
     case "targets_grid":
       return <TargetsGridBlock block={block} />;
+    case "editable_table":
+      return <EditableTableBlock block={block} />;
+    case "section_heading":
+      return block.title ? (
+        <h2 className="text-xl font-bold text-stone-900 font-display pt-2">{block.title}</h2>
+      ) : null;
     default:
       return null;
   }

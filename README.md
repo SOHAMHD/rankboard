@@ -142,7 +142,8 @@ demand at import time.
 
 ```bash
 npm run build:web     # client → client/dist  (static site)
-npm run start:api     # production Uvicorn: 0.0.0.0, $PORT, 2 workers, proxy headers
+npm run start:api     # production Uvicorn: $HOST (default 127.0.0.1), $PORT, 2 workers, proxy headers
+                      # container platforms that route to the external interface need HOST=0.0.0.0
 ```
 
 Full Render deployment instructions — build command, start command, the

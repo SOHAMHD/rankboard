@@ -71,7 +71,8 @@ jobs:
         run: |
           python -c "import app.main" || exit 1
           for f in scripts/*.py; do
-            python -c "import importlib,sys; importlib.import_module('scripts.$(basename "$f" .py))" \
+            mod="scripts.$(basename "$f" .py)"
+            python -c "import importlib; importlib.import_module('$mod')" \
               || { echo "FAILED to import $f"; exit 1; }
           done
           echo "app.main and every script import cleanly"

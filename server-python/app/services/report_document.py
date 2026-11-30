@@ -447,26 +447,50 @@ def _geo_narrative(ga4, ga4_present):
 
     return [" ".join(parts)] if parts else []
 def _landing_narrative(ga4, ga4_present):
-    """Entry pages by active users, with each one's share of all landings."""
+    """Entry pages by active users, with each one's share of the total.
+
+    The denominator is GA4's own de-duplicated total for the section, NOT the
+    sum of the rows. Two things were wrong with summing:
+
+    - `by_landing_page` is fetched with limit 25, so the rows are a top-25 and
+      their sum is not the total. The old wording — "Visitors entered through
+      {len(rows)} pages" — therefore announced "25 pages" for a site with 400,
+      and every share was computed against a fraction of reality.
+    - `activeUsers` is not additive across a dimension anyway. One person who
+      lands on three pages appears in three rows, so even an untruncated sum
+      exceeds the real user count.
+
+    The section already requests metric_aggregations=[TOTAL], so the correct
+    figure is sitting in `totals`. Where it is missing (an older cached report),
+    we fall back to the row sum but drop the share language rather than print a
+    percentage we know to be inflated.
+    """
     rows = _top_rows(ga4, "by_landing_page", "activeUsers", 50) if ga4_present else []
     if not rows:
         return []
-    total = sum(v for _, v in rows)
+
+    totals = _totals(_ga4_month_sections(ga4, "report_month"), "by_landing_page")
+    reported_total = totals.get("activeUsers")
+    have_real_total = _is_num(reported_total) and reported_total > 0
+    total = reported_total if have_real_total else None
+
     top = rows[:3]
 
     def phrase(name, value):
-        share = _share(value, total)
+        share = _share(value, total) if total else None
         return f"{name} ({_int(value)} users{f', {share}' if share else ''})"
 
-    s = f"Visitors entered through {len(rows)} page{'s' if len(rows) != 1 else ''}. "
-    s += f"The most common landing page was {phrase(*top[0])}"
+    # No page count: we only ever saw the top 25, so any number here would be a
+    # floor presented as a fact.
+    s = f"The most common landing page was {phrase(*top[0])}"
     if len(top) > 1:
         s += ", then " + " and ".join(phrase(n, v) for n, v in top[1:])
     s += "."
 
-    lead_share = _share(top[0][1], total)
-    if lead_share and total and (top[0][1] / total) >= 0.5:
-        s += f" That single page took {lead_share} of all entries."
+    if total:
+        lead_share = _share(top[0][1], total)
+        if lead_share and (top[0][1] / total) >= 0.5:
+            s += f" That single page took {lead_share} of all entries."
     return [s]
 
 def _gsc_narrative(gsc, gsc_present, period_label):
@@ -640,6 +664,35 @@ def _posts_block(block_id, title, noun, items):
     }
 
 
+#: The "Wix Data" page: an editable 4-column table a team member fills in by
+#: hand. Both the section heading (block title) and the four column headers are
+#: editable in the report editor and are rendered from this block, so an edit
+#: actually shows in the PDF — unlike the auto sections, whose headings are
+#: fixed. Seeded with blank rows; empty rows (and an all-empty table) are dropped
+#: at render time so the client never sees an unfilled page.
+WIX_DATA_BLOCK_ID = "wix-data"
+WIX_DATA_DEFAULT_TITLE = "Wix Data"
+WIX_DATA_COLUMN_COUNT = 4
+WIX_DATA_MAX_ROWS = 10
+WIX_DATA_SEED_ROWS = 3
+
+
+def _wix_data_block():
+    keys = [f"c{i}" for i in range(WIX_DATA_COLUMN_COUNT)]
+    columns = [{"key": k, "label": f"Column {i + 1}"} for i, k in enumerate(keys)]
+    rows = [{"cells": {k: "" for k in keys}} for _ in range(WIX_DATA_SEED_ROWS)]
+    return {
+        "id": WIX_DATA_BLOCK_ID,
+        "type": "editable_table",
+        "role": "wix_data",
+        "title": WIX_DATA_DEFAULT_TITLE,
+        "editable": True,
+        "maxRows": WIX_DATA_MAX_ROWS,
+        "columns": columns,
+        "rows": rows,
+    }
+
+
 def build_document(gathered: dict) -> dict:
     blob = gathered["blob"]
     period = blob["period_key"]
@@ -723,6 +776,9 @@ def build_document(gathered: dict) -> dict:
         ga4_tbl["by_browser"],
         ga4_tbl["by_operating_system"],
         ga4_tbl["by_language"],
+        # Sits right after the GA4 tables and before Search Console, so the editor's
+        # block order matches where the PDF renders this page.
+        _wix_data_block(),
         _auto_narrative("gsc-notes", "Search Console Notes",
                         _gsc_narrative(gsc, gsc_present, period_label)),
         _gsc_grid(gsc, gsc_present, reason("gsc")),

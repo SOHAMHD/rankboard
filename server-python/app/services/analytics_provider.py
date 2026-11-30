@@ -87,9 +87,12 @@ DERIVED_METRICS = {
     },
     # GA4 uses TWO different engagement averages depending on the report, and they
     # are not interchangeable:
-    #   per active user -> User/Traffic acquisition  (divides by activeUsers)
-    #   per session     -> Landing page & Pages      (divides by sessions)
-    # Landing-page figures only reconcile with GA4 using the per-session form.
+    #   per active user -> User/Traffic acquisition, AND Pages and screens
+    #   per session     -> Landing page
+    # Only the Landing page report uses the per-session form. "Pages and screens"
+    # shows average engagement time per ACTIVE USER, despite being a page-level
+    # report — this comment used to lump the two together, which is why switching
+    # the Pages view's dimension to landingPage leaves it showing the wrong one.
     "averageEngagementTimePerSession": {
         "label": "Avg Engagement Time / Session",
         "helpers": ["userEngagementDuration", "sessions"],
@@ -250,6 +253,7 @@ def get_analytics(
     end_date: str | None = None,
     filters: list[dict] | None = None,
     match: str = "AND",
+    include_breakdowns: bool = False,
 ) -> dict:
     start_date = start_date or "28daysAgo"
     end_date = end_date or "today"
@@ -320,11 +324,22 @@ def get_analytics(
         ("summary", summary_req, lambda r: _summary(r)),
         ("byDate", bydate_req, lambda r: {"rows": _date_rows(r)}),
     ]
-    for bucket, dimension, limit in _BREAKDOWNS:
-        jobs.append(
-            (bucket, _breakdown_req(dimension, limit),
-             lambda r: {"rows": _rows(r), "totals": _totals(r)})
-        )
+    # The seven _BREAKDOWNS buckets used to be requested here on every call.
+    # Nothing consumed them: the Traffic screen reads only `summary` and
+    # `byDate`, and the one place the client shows a channel split
+    # (EventsReport) gets it from its own /analytics/custom POST. So every
+    # dashboard load was making seven extra GA4 round trips against the
+    # property's quota and discarding all seven responses.
+    #
+    # The capability is not lost — `get_dimension_breakdown` below serves the
+    # same data on demand, which is how the breakdown endpoint already works.
+    # Pass include_breakdowns=True to restore the old eager behaviour.
+    if include_breakdowns:
+        for bucket, dimension, limit in _BREAKDOWNS:
+            jobs.append(
+                (bucket, _breakdown_req(dimension, limit),
+                 lambda r: {"rows": _rows(r), "totals": _totals(r)})
+            )
 
     def _run(job):
         key, req, parse = job

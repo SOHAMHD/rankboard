@@ -56,6 +56,12 @@ Notes on the flags:
 - `--host 0.0.0.0` — Render routes to the container's external interface;
   the Uvicorn default of `127.0.0.1` is unreachable and the deploy will hang on
   the port scan.
+
+  **This is Render-specific.** `npm run start:api` now defaults to
+  `${HOST:-127.0.0.1}`, because on the cPanel/reverse-proxy target the proxy
+  connects over loopback and binding every interface exposes the API directly
+  (see `SERVER-REQUIREMENTS.md` §7). If you use `npm run start:api` here rather
+  than the literal command above, set `HOST=0.0.0.0` in the Render environment.
 - `--port $PORT` — Render assigns the port. `app/config.py` also reads `PORT`,
   but the uvicorn CLI flag is what actually binds.
 - `--proxy-headers` — **required.** Render terminates TLS at its edge proxy, so

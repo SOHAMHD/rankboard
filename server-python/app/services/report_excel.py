@@ -97,7 +97,7 @@ _MUTED_FONT = Font(name="Arial", color=_MUTED, size=10)
 #: as a cell fill — the sheet's only block of colour is the header band, and a
 #: green wash behind every improved month would put that back.
 _RANK_UP_FONT = Font(name="Arial", color="15803D", size=10, bold=True)    # green-700
-_RANK_DOWN_FONT = Font(name="Arial", color="B91C1C", size=10, bold=True)  # red-700
+_RANK_DOWN_FONT = Font(name="Arial", color="F70000", size=10, bold=True)  # bright red
 _NOTE_FONT = Font(name="Arial", color=_MUTED, size=9, italic=True)
 
 _HAIR = Side(style="thin", color=_GRID)

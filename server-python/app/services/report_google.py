@@ -1,9 +1,32 @@
 import calendar
 import concurrent.futures
+import logging
 from datetime import date, datetime, timedelta, timezone
 
 from . import analytics_provider as ga
 from . import search_console_provider as scp
+
+logger = logging.getLogger(__name__)
+
+# WHY NO EXCEPTION TEXT APPEARS IN A GoogleFetchError MESSAGE
+#
+# Every message raised from this module reaches the caller, and then stays
+# reachable: report_service._fetch_section turns a GoogleFetchError into
+# blob["sources"][…]["reason"], freeze() persists that into
+# report_version.data_json, and GET /api/reports/{id} hands it to any
+# AUTHOR_ROLES user — which includes Team, the lowest author role.
+#
+# So the stringified exception must never appear in one. Google's client
+# stringifies an HttpError to the full request URI and response body, which name
+# the service-account principal, the GCP project and — when the key is a file
+# path — where it sits on disk. analytics_provider and search_console_provider
+# already follow this rule (see the note above analytics_provider._GA_FAILED);
+# this module did not, and leaked the key's location to Team users on any
+# credential-load failure. The detail goes to the log, a fixed string goes out.
+#
+# The property id and site URL are deliberately kept in these messages: they
+# belong to the project, the caller can already see both in project settings,
+# and without them a multi-project failure is undiagnosable from the report.
 
 MATURATION_DAYS = 2
 
@@ -143,6 +166,47 @@ def report_window(period_key: str, now: datetime | None = None) -> tuple[str, st
     return start, end
 
 
+def comparison_window(period_key: str, now: datetime | None = None) -> tuple[str, str]:
+    """The previous-period window, matched in length to the current one.
+
+    A month-to-date report covers 1st..today. Comparing that against the WHOLE
+    previous month compares (say) 12 days against 30 and every delta reads as a
+    ~60% collapse — so every month-to-date report this tool produced was wrong
+    in its trend direction, which is the one thing a client actually reads.
+
+    GA4's own "preceding period" comparison always matches window length, and
+    this now does the same: 1..12 October is compared against 1..12 September.
+
+    A complete month still compares against the complete previous month, so
+    finalised reports are unchanged.
+    """
+    cur_start, cur_end = report_window(period_key, now)
+    prev_start, prev_end = month_bounds(previous_period(period_key))
+
+    # Only clip while the current month is still running. A FINISHED month is
+    # compared against the whole previous month, even when they differ in length
+    # (30 vs 31 days) — that is the month-on-month comparison everyone expects,
+    # and clipping it would quietly drop the 31st from a finalised report while
+    # still labelling the column with the month's name.
+    if period_is_complete(period_key, now):
+        return prev_start, prev_end
+
+    cur_days = (date.fromisoformat(cur_end) - date.fromisoformat(cur_start)).days
+    if cur_days < 0:
+        # `now` is before the period even starts, so report_window clamped cur_end
+        # below cur_start and the length is negative. There is no current data to
+        # compare against; return the full previous month rather than an inverted
+        # (end < start) window. gather() discards prev_range for a not-started
+        # period, so this is only reached by a direct caller, but the helper must
+        # not hand one back a broken range.
+        return prev_start, prev_end
+    clipped_end = min(
+        date.fromisoformat(prev_start) + timedelta(days=cur_days),
+        date.fromisoformat(prev_end),
+    )
+    return prev_start, clipped_end.isoformat()
+
+
 def _num(raw):
     try:
         f = float(raw)
@@ -189,12 +253,14 @@ def _ga4_call(client, request, property_id: str):
         return client.run_report(request)
     except Exception as exc:  # noqa: BLE001 — classified and re-raised below
         if gax is not None and isinstance(exc, (gax.PermissionDenied, gax.Unauthenticated)):
+            logger.exception("GA4 access denied for property %s", property_id)
             raise GoogleAccessError(
-                f"GA4 403 for property {property_id}: service account lacks access ({exc})"
-            )
+                f"GA4 403 for property {property_id}: service account lacks access"
+            ) from None
+        logger.exception("GA4 request failed for property %s", property_id)
         raise GoogleTransportError(
-            f"GA4 transport error for property {property_id} (retryable): {exc}"
-        )
+            f"GA4 transport error for property {property_id} (retryable)"
+        ) from None
 
 
 def _ga4_run_section(client, resource, section, date_range, property_id) -> dict:
@@ -322,8 +388,12 @@ def fetch_ga4(property_id, cur_range: tuple[str, str], prev_range: tuple[str, st
         # Validate credentials up front so a bad key still produces the same
         # GoogleAccessError it always did, rather than surfacing from a worker.
         ga._analytics_client()
-    except Exception as exc:
-        raise GoogleAccessError(f"GA4 credentials could not be loaded for property {pid}: {exc}")
+    except Exception:
+        # Fixed string only. This is the branch that leaked the key's path on
+        # disk: an unreadable or moved key file raises FileNotFoundError, whose
+        # str() is the filename.
+        logger.exception("GA4 credentials could not be loaded for property %s", pid)
+        raise GoogleAccessError(ga._GA_CREDS) from None
 
     report = _ga4_collect(resource, cur_range, pid)
     prior = _ga4_collect(resource, prev_range, pid)
@@ -357,16 +427,19 @@ def _gsc_query(service, site_url: str, body: dict) -> list[dict]:
             except (TypeError, ValueError):
                 status = None
         if status in (401, 403):
+            logger.exception("GSC %s for %s: service account lacks access", status, site_url)
             raise GoogleAccessError(
-                f"GSC {status} for {site_url}: service account lacks access ({exc})"
-            )
+                f"GSC {status} for {site_url}: service account lacks access"
+            ) from None
         if status == 400:
+            logger.exception("GSC 400 for %s: request rejected", site_url)
             raise GoogleAccessError(
-                f"GSC 400 for {site_url}: request rejected — check the exact gsc_site_url ({exc})"
-            )
+                f"GSC 400 for {site_url}: request rejected — check the exact gsc_site_url"
+            ) from None
+        logger.exception("GSC request failed for %s", site_url)
         raise GoogleTransportError(
-            f"GSC transport error for {site_url} (retryable): {exc}"
-        )
+            f"GSC transport error for {site_url} (retryable)"
+        ) from None
 
 
 def _gsc_collect(service, site_url: str, date_range: tuple[str, str]) -> dict:
@@ -406,6 +479,9 @@ def fetch_gsc(site_url, cur_range: tuple[str, str], prev_range: tuple[str, str])
 
     service, err = scp._build_service()
     if err:
+        # `err` is safe to interpolate: _build_service already logs the exception
+        # and returns one of its own fixed strings (_SC_CREDS / _SC_FAILED), never
+        # the stringified exception. Do not change it to pass an exception through.
         raise GoogleAccessError(f"GSC could not be initialised for {url}: {err}")
 
     report = _gsc_collect(service, url, cur_range)

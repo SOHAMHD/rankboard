@@ -5,9 +5,10 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import logging_setup
-from .config import CORS_ORIGINS, DEBUG
+from .config import CORS_ORIGINS, DEBUG, HSTS_MAX_AGE, TRUSTED_HOSTS
 from .db import close_pool, db_session, init_db
 from .services import report_pdf
 from .routers import (
@@ -82,6 +83,69 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Security response headers.
+#
+# There were none, and nothing in the repo supplied them either — no .htaccess,
+# no nginx conf — so on a hand-configured host "not written down" meant "not
+# set". They are added here rather than only in the proxy config because this is
+# the layer that ships with the code: a redeploy cannot silently lose them, and
+# a misconfigured or replaced proxy cannot either. The proxy still needs its own
+# copy for the static frontend, which never reaches this process (see
+# SERVER-REQUIREMENTS.md §8).
+#
+# Registered AFTER CORSMiddleware, so it sits outside it and the headers land on
+# preflight and CORS-rejected responses too.
+# ─────────────────────────────────────────────────────────────────────────────
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+
+    # nosniff: this API returns JSON, and a browser guessing otherwise on an
+    # error body is the whole content-sniffing XSS class.
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    # No page here is ever meant to be framed.
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    # The API serves JSON and PNG report covers, never HTML or script — so it can
+    # afford the strictest possible policy. 'none' plus frame-ancestors 'none'
+    # means an injected response body has nothing it is permitted to load.
+    # The frontend's CSP is a different, looser policy and belongs in the proxy.
+    #
+    # Exception: the Swagger/ReDoc UI (only mounted when DEBUG is on) is real HTML
+    # that pulls its JS/CSS from a CDN, and 'default-src none' would render it
+    # blank. Those dev-only doc pages still get frame-ancestors 'none' via
+    # X-Frame-Options above; they just don't get the resource lockdown.
+    if request.url.path not in ("/docs", "/redoc", "/openapi.json"):
+        response.headers.setdefault(
+            "Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'"
+        )
+
+    # HSTS only over HTTPS. Sent on a plain-HTTP response it is ignored by spec,
+    # but sending it there is still wrong — and behind a proxy the only honest
+    # signal of the client's scheme is X-Forwarded-Proto (uvicorn --proxy-headers
+    # folds it into request.url.scheme).
+    forwarded = request.headers.get("x-forwarded-proto", "")
+    proto = forwarded.split(",")[0].strip().lower() or request.url.scheme
+    if proto == "https":
+        response.headers.setdefault(
+            "Strict-Transport-Security", f"max-age={HSTS_MAX_AGE}"
+        )
+    return response
+
+
+# Host-header allow-list. Opt-in: see config.TRUSTED_HOSTS for why a wrong value
+# here is an outage rather than a degradation. Registered last, so it is the
+# outermost of the three and rejects a bad Host before any other work happens.
+if TRUSTED_HOSTS:
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=TRUSTED_HOSTS)
+else:
+    logger.warning(
+        "TRUSTED_HOSTS is not set — Host-header validation is OFF. Set it to the "
+        "API's real hostname(s), comma-separated, in server-python/.env."
+    )
 
 
 @app.get("/health", include_in_schema=False)

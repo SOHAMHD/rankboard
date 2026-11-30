@@ -30,6 +30,30 @@ AGENCY_NAME = os.environ.get("AGENCY_NAME", "InfyApp Development")
 DEBUG = os.environ.get("DEBUG", "false").strip().lower() in {"1", "true", "yes", "on"}
 
 CORS_ORIGINS = [o.strip() for o in os.environ.get("CORS_ORIGINS", APP_URL).split(",") if o.strip()]
+
+#: Hostnames this API will answer to, comma-separated (e.g.
+#: "seo.example.com,www.seo.example.com"). Feeds Starlette's TrustedHostMiddleware,
+#: which rejects a request whose Host header is not in the list — the defence
+#: against Host-header poisoning behind a proxy that forwards whatever it is given.
+#:
+#: Deliberately OPT-IN: left unset the middleware is skipped and a warning is
+#: logged. A wrong value here returns 400 for every request including /health,
+#: which on a platform that health-checks before routing traffic is an outage
+#: that looks like a crash. Set it once the real hostname is known.
+TRUSTED_HOSTS = [h.strip() for h in os.environ.get("TRUSTED_HOSTS", "").split(",") if h.strip()]
+
+#: HSTS max-age in seconds, sent only on HTTPS responses.
+#:
+#: Defaults to one day rather than the usual year on purpose. HSTS is a promise a
+#: browser caches and will not let the user click through: get the certificate or
+#: a subdomain wrong with max-age=31536000 and that browser refuses the site for
+#: a year with no override. Ship at a day, confirm HTTPS is solid everywhere,
+#: then raise it to 31536000.
+#:
+#: includeSubDomains is NOT sent. On shared hosting a sibling subdomain is
+#: frequently still plain HTTP, and including it here would break that too.
+#: Add it deliberately once every subdomain is known to be HTTPS.
+HSTS_MAX_AGE = int(os.environ.get("HSTS_MAX_AGE", 86400))
 BREVO_API_KEY = os.environ.get("BREVO_API_KEY", "")
 EMAIL_FROM = os.environ.get("EMAIL_FROM", "SEO Dashboard <no-reply@example.com>")
 
