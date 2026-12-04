@@ -12,6 +12,7 @@ import {
   Search,
   Settings,
   ShieldAlert,
+  Trash2,
   X,
 } from "lucide-react";
 import { api } from "../api";
@@ -19,6 +20,7 @@ import { useToast } from "../toast.jsx";
 import {
   TopBar,
   Modal,
+  ConfirmModal,
   ErrorNote,
   Toggle,
   INPUT_CLS,
@@ -171,7 +173,7 @@ function StatusCell({ cell }) {
 // A project is "fully healthy" unless the site is warn/fail, an incident is open,
 // the report is late/missed, or a blog commitment was missed.
 function needsAttention(p) {
-  return p.state === "active" && (
+  return (
     p.website_status === "warn" || p.website_status === "fail" ||
     (p.open_incidents || 0) > 0 ||
     p.report_status === "late" || p.report_status === "missed" ||
@@ -692,8 +694,10 @@ function ProjectPicker({ onClose, onPick }) {
 
 // ── main view ────────────────────────────────────────────────────────────────
 export function MonitorView({ user, onBack, onLogout }) {
+  const toast = useToast();
   const isSuper = isAdmin(user);
   const [summary, setSummary] = useState(null);
+  const summaryRequest = useRef(0);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState(null);
@@ -701,6 +705,9 @@ export function MonitorView({ user, onBack, onLogout }) {
   const [tab, setTab] = useState("overview");
   const [open, setOpen] = useState(null); // {id, name}
   const [picking, setPicking] = useState(false);
+  const [removeProject, setRemoveProject] = useState(null);
+  const [removing, setRemoving] = useState(false);
+  const [removeError, setRemoveError] = useState(null);
   const [month, setMonth] = useState(currentPeriod);      // persists across project navigation
   const [months, setMonths] = useState(lastTwelveMonths); // fallback list; /months merged in
 
@@ -712,18 +719,23 @@ export function MonitorView({ user, onBack, onLogout }) {
   const [search, setSearch] = useState("");
 
   const loadSummary = useCallback(async () => {
+    const request = ++summaryRequest.current;
     setRefreshing(true);
     try {
       const d = await api(`/monitor/summary?month=${month}`);
+      if (request !== summaryRequest.current) return;
       setSummary(d);
       setDisabledOff(false);
       setError(null);
     } catch (err) {
+      if (request !== summaryRequest.current) return;
       if (err.status === 404) setDisabledOff(true);
       else setError(err.message);
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (request === summaryRequest.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, [month]);
 
@@ -749,20 +761,45 @@ export function MonitorView({ user, onBack, onLogout }) {
     api("/monitor/runs").then((d) => setRuns(d.runs || [])).catch((err) => setError(err.message));
   }, [tab]);
 
-  const allProjects = useMemo(() => summary?.projects || [], [summary]);
-  const activeProjects = useMemo(() => allProjects.filter((p) => p.state === "active"), [allProjects]);
+  async function confirmRemoval() {
+    const { project_id, name } = removeProject;
+    setRemoving(true);
+    setRemoveError(null);
+    try {
+      await api(`/monitor/projects/${project_id}/settings`, {
+        method: "PATCH",
+        body: { enabled: false },
+      });
+      setSummary((current) => current && {
+        ...current,
+        projects: current.projects.filter((p) => p.project_id !== project_id),
+      });
+      setRemoveProject(null);
+      toast.success(`“${name}” was removed from SEO Monitor.`);
+      loadSummary();
+    } catch (err) {
+      setRemoveError(err.message);
+    } finally {
+      setRemoving(false);
+    }
+  }
+
+  const activeProjects = useMemo(
+    () => (summary?.projects || []).filter((p) => p.state === "active"),
+    [summary]
+  );
   const healthyWebsites = useMemo(
     () => activeProjects.filter((p) => p.website_status === "ok").length,
     [activeProjects]
   );
-  const attentionProjects = useMemo(() => allProjects.filter(needsAttention), [allProjects]);
+  const attentionProjects = useMemo(() => activeProjects.filter(needsAttention), [activeProjects]);
 
   // Rows for the overview table: apply the All / Needs-attention tab, then the search.
   const overviewRows = useMemo(() => {
-    const base = ovFilter === "attention" ? attentionProjects : allProjects;
+    const base = ovFilter === "attention" ? attentionProjects : activeProjects;
     const q = search.trim().toLowerCase();
     return q ? base.filter((p) => String(p.name || "").toLowerCase().includes(q)) : base;
-  }, [ovFilter, attentionProjects, allProjects, search]);
+  }, [ovFilter, attentionProjects, activeProjects, search]);
 
   return (
     <div className="min-h-screen bg-stone-100">
@@ -844,10 +881,10 @@ export function MonitorView({ user, onBack, onLogout }) {
                   <StatCard icon={AlertTriangle} label="Needs attention" value={attentionProjects.length} sub="Website warnings & issues" tone="red" />
                 </div>
 
-                {allProjects.length === 0 ? (
+                {activeProjects.length === 0 ? (
                   <Centered>
                     <Activity size={26} className="mx-auto text-stone-300" />
-                    <p className="text-sm text-stone-500 mt-3">No checks have run yet — enable a project and press “Recheck now”.</p>
+                    <p className="text-sm text-stone-500 mt-3">No projects are being monitored.</p>
                     {isSuper && (
                       <button onClick={() => setPicking(true)} className={`${BTN_PRIMARY} px-4 py-2 mt-5 inline-flex items-center gap-1.5 whitespace-nowrap`}>
                         <Plus size={14} /> Configure a project
@@ -891,12 +928,13 @@ export function MonitorView({ user, onBack, onLogout }) {
                             <th className="px-4 py-3 font-semibold">Monthly report</th>
                             <th className="px-4 py-3 font-semibold">Incidents</th>
                             <th className="px-5 py-3 font-semibold">Last checked</th>
+                            {isSuper && <th className="px-4 py-3 text-right font-semibold">Actions</th>}
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-stone-100">
                           {overviewRows.length === 0 ? (
                             <tr>
-                              <td colSpan={6} className="px-5 py-10 text-center text-sm text-stone-400">
+                              <td colSpan={isSuper ? 7 : 6} className="px-5 py-10 text-center text-sm text-stone-400">
                                 {search.trim()
                                   ? "No projects match your search."
                                   : ovFilter === "attention"
@@ -906,53 +944,51 @@ export function MonitorView({ user, onBack, onLogout }) {
                             </tr>
                           ) : (
                             overviewRows.map((p) => {
-                              const active = p.state === "active";
-                              const when = active ? formatWhenIST(p.last_observed_at) : null;
+                              const when = formatWhenIST(p.last_observed_at);
                               return (
                                 <tr
                                   key={p.project_id}
                                   onClick={() => setOpen({ id: p.project_id, name: p.name })}
-                                  tabIndex={0}
-                                  role="button"
-                                  onKeyDown={(e) => {
-                                    if (e.key === "Enter" || e.key === " ") {
-                                      e.preventDefault();
-                                      setOpen({ id: p.project_id, name: p.name });
-                                    }
-                                  }}
-                                  className="cursor-pointer hover:bg-stone-50 transition-colors focus:outline-none focus:bg-stone-50"
+                                  className="cursor-pointer hover:bg-stone-50 focus-within:bg-stone-50 transition-colors"
                                 >
                                   <td className="px-5 py-3.5">
-                                    <span className="flex items-center gap-2">
-                                      <span className="font-semibold text-stone-800">{p.name}</span>
-                                      {!active && (
-                                        <span className={`text-xs px-2 py-0.5 rounded-full ${GRAY}`}>Excluded</span>
-                                      )}
-                                    </span>
+                                    <button type="button" className="rounded-sm text-left font-semibold text-stone-800">{p.name}</button>
                                   </td>
-                                  {active ? (
-                                    <>
-                                      <td className="px-4 py-3.5"><StatusCell cell={websiteCell(p.website_status)} /></td>
-                                      <td className="px-4 py-3.5"><StatusCell cell={blogCell(p.blog_status, p.blog_coverage)} /></td>
-                                      <td className="px-4 py-3.5"><StatusCell cell={reportCell(p.report_status)} /></td>
-                                      <td className="px-4 py-3.5">
-                                        {p.open_incidents > 0
-                                          ? <span className="font-semibold text-red-700 tabular-nums">{p.open_incidents}</span>
-                                          : <span className="text-stone-300">—</span>}
-                                      </td>
-                                      <td className="px-5 py-3.5 whitespace-nowrap">
-                                        {when ? (
-                                          <span className="leading-tight">
-                                            <span className="block text-stone-700 tabular-nums">{when.time}</span>
-                                            <span className="block text-xs text-stone-400">{when.day}</span>
-                                          </span>
-                                        ) : (
-                                          <span className="text-stone-300">—</span>
-                                        )}
-                                      </td>
-                                    </>
-                                  ) : (
-                                    <td colSpan={5} className="px-4 py-3.5 text-xs text-stone-400">Monitoring disabled for this project.</td>
+                                  <td className="px-4 py-3.5"><StatusCell cell={websiteCell(p.website_status)} /></td>
+                                  <td className="px-4 py-3.5"><StatusCell cell={blogCell(p.blog_status, p.blog_coverage)} /></td>
+                                  <td className="px-4 py-3.5"><StatusCell cell={reportCell(p.report_status)} /></td>
+                                  <td className="px-4 py-3.5">
+                                    {p.open_incidents > 0
+                                      ? <span className="font-semibold text-red-700 tabular-nums">{p.open_incidents}</span>
+                                      : <span className="text-stone-300">—</span>}
+                                  </td>
+                                  <td className="px-5 py-3.5 whitespace-nowrap">
+                                    {when ? (
+                                      <span className="leading-tight">
+                                        <span className="block text-stone-700 tabular-nums">{when.time}</span>
+                                        <span className="block text-xs text-stone-400">{when.day}</span>
+                                      </span>
+                                    ) : (
+                                      <span className="text-stone-300">—</span>
+                                    )}
+                                  </td>
+                                  {isSuper && (
+                                    <td className="px-4 py-2 text-right">
+                                      <button
+                                        type="button"
+                                        aria-label={`Remove ${p.name} from SEO Monitor`}
+                                        title="Remove from SEO Monitor"
+                                        disabled={removing}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setRemoveError(null);
+                                          setRemoveProject(p);
+                                        }}
+                                        className="inline-flex items-center justify-center rounded-lg p-2 text-stone-500 hover:bg-red-50 hover:text-red-700 focus-visible:text-red-700 disabled:opacity-50"
+                                      >
+                                        <Trash2 size={16} aria-hidden="true" />
+                                      </button>
+                                    </td>
                                   )}
                                 </tr>
                               );
@@ -1038,6 +1074,18 @@ export function MonitorView({ user, onBack, onLogout }) {
           onClose={() => setPicking(false)}
           onPick={(p) => { setPicking(false); setOpen({ id: p.id, name: p.name }); }}
         />
+      )}
+      {removeProject && (
+        <ConfirmModal
+          title={`Remove “${removeProject.name}” from SEO Monitor?`}
+          confirmLabel="Remove from Monitor"
+          busy={removing}
+          onCancel={() => { if (!removing) setRemoveProject(null); }}
+          onConfirm={confirmRemoval}
+        >
+          <p>This stops monitoring for the project. You can turn it back on through Configure a project.</p>
+          <ErrorNote>{removeError}</ErrorNote>
+        </ConfirmModal>
       )}
     </div>
   );

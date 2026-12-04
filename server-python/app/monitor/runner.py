@@ -1,6 +1,6 @@
 """The scheduled tick: ties website / blogs / reconcile / reports / incidents into
-one run. The runner is the ONLY creator of monitor_runs and the ONLY caller of
-outbox.flush.
+one run. The runner records the scheduled checks in monitor_runs and flushes the
+outbox after queuing the digests.
 
 Each slot is claimed transactionally (INSERT ... ON CONFLICT (run_key) DO NOTHING
 RETURNING id), so two instances firing in the same minute cannot both run
@@ -127,7 +127,7 @@ def run_project_checks(db, *, run_id, project_id: int, project_name, config: dic
     """
     period = _previous_period(now)
     current = now.strftime("%Y-%m")          # the in-progress month
-    psum: dict = {"project_id": project_id}
+    psum: dict = {"project_id": project_id, "project_name": project_name}
 
     if config.get("website_enabled", True):
         obs = website.check_website(db, run_id=run_id, project_id=project_id, now=now)
@@ -204,14 +204,14 @@ def run_tick(db, *, now: datetime | None = None) -> dict:
         for proj in eligible:
             pid = proj["project_id"]
             config = _coerce_config(proj["config"])
-            psum: dict = {"project_id": pid}
             try:
                 psum = run_project_checks(db, run_id=run_id, project_id=pid,
                                           project_name=proj["project_name"], config=config,
                                           now=now, director=director)
             except Exception as exc:  # noqa: BLE001 — one project must not abort the tick
                 logger.exception("Monitor tick: project %s failed", pid)
-                psum["error"] = f"{type(exc).__name__}: {exc}"
+                psum = {"project_id": pid, "project_name": proj["project_name"],
+                        "error": f"{type(exc).__name__}: {exc}"}
                 errors += 1
             per_project.append(psum)
 

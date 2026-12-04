@@ -556,6 +556,14 @@ def update_settings(project_id: int, payload: dict = Body(...),
             (project_id, _current_period(now), values["monthly_blog_target"]),
         )
 
+    # Do not deliver old project-specific alerts if monitoring is re-enabled later.
+    if values.get("enabled") == 0:
+        db.execute(
+            "UPDATE monitor_outbox SET status = 'skipped'"
+            " WHERE project_id = ? AND status = 'pending'",
+            (project_id,),
+        )
+
     reason = payload.get("reason") if isinstance(payload.get("reason"), str) else None
     audit = {
         "old": {**{c: current[c] for c in _SETTINGS_COLUMNS}, "config": current["config"]},

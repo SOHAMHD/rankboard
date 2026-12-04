@@ -142,11 +142,13 @@ CREATE TABLE IF NOT EXISTS monitor_outbox (
   to_email    TEXT NOT NULL,
   subject     TEXT NOT NULL,
   body        TEXT NOT NULL,
+  html_body   TEXT,
   status      TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sent','skipped','failed')),
   email_id    INTEGER REFERENCES emails(id) ON DELETE SET NULL,
   created_at  TEXT NOT NULL DEFAULT to_char((now() AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS'),
   sent_at     TEXT
 );
+ALTER TABLE monitor_outbox ADD COLUMN IF NOT EXISTS html_body TEXT;
 -- One message per dedupe_key: a flapping site cannot mail the Director hourly.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_monitor_outbox_dedupe
   ON monitor_outbox (dedupe_key);

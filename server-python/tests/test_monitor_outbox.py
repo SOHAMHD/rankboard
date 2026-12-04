@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from app.monitor import config as mcfg
-from app.monitor import outbox
+from app.monitor import email_templates, outbox, watchdog
 
 UTC = timezone.utc
 NOW = datetime(2026, 12, 1, 9, 0, 0, tzinfo=UTC)
@@ -33,10 +33,13 @@ class _Cur:
 
 
 class _FakeDB:
-    def __init__(self, *, obs=None, blog=None, report=None):
+    def __init__(self, *, obs=None, blog=None, report=None, enabled=True, run_summary=None, projects=None):
         self.obs = obs
         self.blog = blog
         self.report = report
+        self.enabled = enabled
+        self.run_summary = run_summary
+        self.projects = projects or []
         self.incidents = []
         self.outbox = []
         self._iid = 0
@@ -49,6 +52,14 @@ class _FakeDB:
         # ── SELECTs ──
         if "FROM MONITOR_OBSERVATIONS" in u:
             return _Cur(one=self.obs)
+        if "FROM MONITOR_SETTINGS" in u:
+            return _Cur(one={"enabled": self.enabled})
+        if "SELECT SUMMARY FROM MONITOR_RUNS" in u:
+            return _Cur(one={"summary": self.run_summary})
+        if "FROM MONITOR_RUNS" in u:
+            return _Cur()
+        if "FROM PROJECTS" in u:
+            return _Cur(many=[project for project in self.projects if project["id"] in p])
         if "FROM MONITOR_PERIOD_RESULTS" in u and "'BLOGS'" in u:
             return _Cur(one=self.blog)
         if "FROM MONITOR_PERIOD_RESULTS" in u and "'REPORTS'" in u:
@@ -90,19 +101,26 @@ class _FakeDB:
 
         # ── outbox writes ──
         if u.startswith("INSERT INTO MONITOR_OUTBOX"):
-            dk, pid, to_email, subject, body = p
+            dk, pid, to_email, subject, body, html_body = p
             if any(o["dedupe_key"] == dk for o in self.outbox):
                 return _Cur(lastrowid=None)          # ON CONFLICT DO NOTHING
             self._oid += 1
             self.outbox.append({"id": self._oid, "dedupe_key": dk, "project_id": pid,
-                                "to_email": to_email, "subject": subject, "body": body,
+                                "to_email": to_email, "subject": subject, "body": body, "html_body": html_body,
                                 "status": "pending", "email_id": None, "sent_at": None})
             return _Cur(lastrowid=self._oid)
         if u.startswith("UPDATE MONITOR_OUTBOX") and "FAILED" in u:
-            (oid,) = p
+            oid = p[-1]
             for o in self.outbox:
                 if o["id"] == oid:
                     o["status"] = "failed"
+                    if len(p) == 2:
+                        o["email_id"] = p[0]
+            return _Cur()
+        if u.startswith("UPDATE MONITOR_OUTBOX") and "SKIPPED" in u:
+            for o in self.outbox:
+                if o["id"] == p[0]:
+                    o["status"] = "skipped"
             return _Cur()
         if u.startswith("UPDATE MONITOR_OUTBOX"):            # sent
             sent_at, email_id, oid = p
@@ -217,6 +235,8 @@ def test_ops11_12_flag_on_sends_to_director_only(monkeypatch):
     def fake_deliver(db, *, email, subject, body, html=None, category=None, project_id=None):
         recipients.append(email)
         assert category == "monitor"
+        assert "Website down" in html
+        assert "HTTP response — 503" in body
         return {"id": 555, "delivery": "sent"}
 
     monkeypatch.setattr(outbox.email_service, "_deliver", fake_deliver)
@@ -245,6 +265,108 @@ def test_flush_unset_director_leaves_pending(monkeypatch):
     assert db.outbox[0]["status"] == "pending"
 
 
+def test_flush_skips_alert_if_project_was_disabled(monkeypatch):
+    monkeypatch.setattr(mcfg, "MONITOR_SEND_ENABLED", True)
+    monkeypatch.setattr(mcfg, "MONITOR_DIRECTOR_EMAIL", DIRECTOR)
+    monkeypatch.setattr(outbox.email_service, "_deliver",
+                        lambda *a, **k: pytest.fail("must not send for a disabled project"))
+    db = _FakeDB(obs=_fail_obs(), enabled=False)
+    outbox.process_incidents(db, project_id=3, period_key=PERIOD, now=NOW)
+
+    assert outbox.flush(db, now=NOW) == {"sent": 0, "failed": 0, "skipped": 1}
+    assert db.outbox[0]["status"] == "skipped"
+
+
+def _daily_summary():
+    return {
+        "date": "2026-12-04", "period": "2026-11", "run_key": "tick:2026-12-04T08:15",
+        "projects": 2, "errors": 1,
+        "per_project": [{
+            "project_id": 28, "project_name": "Galactic & Co",
+            "website": [["http_status", "ok"], ["tls", "warn"]],
+            "blog_coverage": "partial", "blog_discovered": 20,
+            "blog_status": "not_configured", "blog_status_current": "short",
+            "report_status": "on_time", "report_status_current": "pending",
+            "incidents": {"opened": [], "resolved": ["website_down"], "enqueued": 1},
+        }, {"project_id": 12, "project_name": "Can Estimating", "error": "TimeoutError: details"}],
+    }
+
+
+def test_daily_digest_shows_project_names_and_distinct_periods():
+    message = email_templates.compose_daily(_daily_summary())
+    assert "Galactic &amp; Co" in message.html_body
+    assert "Homepage — Operational\nSSL certificate — Warning" in message.body
+    assert "Blogs · December 2026 — Below target" in message.body
+    assert "Blogs · November 2026 — Not configured" in message.body
+    assert "Blog discovery coverage — Partial" in message.body
+    assert "Articles found in the scan — 20" in message.body
+    assert "Report delivery · December 2026 — Pending" in message.body
+    assert "Report delivery · November 2026 — On time" in message.body
+    assert "Resolved incidents — Website down" in message.body
+    assert "Can Estimating\nChecks — Could not complete" in message.body
+    assert "Projects with check errors — 1" in message.body
+    assert "per_project:" not in message.body and "tick:" not in message.body
+
+
+def test_pending_legacy_daily_is_rebuilt_from_its_saved_run(monkeypatch):
+    monkeypatch.setattr(mcfg, "MONITOR_SEND_ENABLED", True)
+    monkeypatch.setattr(mcfg, "MONITOR_DIRECTOR_EMAIL", DIRECTOR)
+    sent = []
+    monkeypatch.setattr(outbox.email_service, "_deliver",
+                        lambda *a, **k: sent.append(k) or {"id": 1, "delivery": "sent"})
+    summary = _daily_summary()
+    summary["per_project"][0].pop("project_name")
+    db = _FakeDB(run_summary=summary, projects=[{"id": 28, "name": "Galactic & Co"}])
+    db.outbox.append({
+        "id": 1, "dedupe_key": "daily:2026-12-04", "project_id": None, "status": "pending",
+        "subject": "[Monitor] Daily summary — 2026-12-04", "html_body": None,
+        "body": "run_key: tick:2026-12-04T08:15\nper_project:\n  project_id: 28",
+    })
+
+    assert outbox.flush(db, now=NOW)["sent"] == 1
+    assert "Galactic & Co" in sent[0]["body"]
+    assert "Galactic &amp; Co" in sent[0]["html"]
+    assert "per_project:" not in sent[0]["body"]
+
+
+@pytest.mark.parametrize("delivery", ["failed", "outbox"])
+def test_unsent_provider_result_is_recorded_as_failed(monkeypatch, delivery):
+    monkeypatch.setattr(mcfg, "MONITOR_SEND_ENABLED", True)
+    monkeypatch.setattr(mcfg, "MONITOR_DIRECTOR_EMAIL", DIRECTOR)
+    monkeypatch.setattr(outbox.email_service, "_deliver", lambda *a, **k: {"id": 31, "delivery": delivery})
+    db = _FakeDB()
+    outbox.enqueue_daily(db, summary=_daily_summary(), to_email=DIRECTOR, now=NOW)
+
+    assert outbox.flush(db, now=NOW) == {"sent": 0, "failed": 1, "skipped": 0}
+    assert db.outbox[0]["status"] == "failed"
+    assert db.outbox[0]["email_id"] == 31
+
+
+def test_all_monitor_email_types_deliver_their_rendered_html(monkeypatch):
+    monkeypatch.setattr(mcfg, "MONITOR_SEND_ENABLED", True)
+    monkeypatch.setattr(mcfg, "MONITOR_DIRECTOR_EMAIL", DIRECTOR)
+    sent = []
+    monkeypatch.setattr(outbox.email_service, "_deliver",
+                        lambda *a, **k: sent.append(k) or {"id": len(sent), "delivery": "sent"})
+    db = _FakeDB(obs=_fail_obs())
+    outbox.process_incidents(db, project_id=3, period_key=PERIOD, now=NOW)
+    db.obs = _ok_obs()
+    outbox.process_incidents(db, project_id=3, period_key=PERIOD, now=NOW)
+    outbox.enqueue_daily(db, summary=_daily_summary(), to_email=DIRECTOR, now=NOW)
+    outbox.enqueue_weekly(db, summary={"week": "2026-W49", "period": PERIOD}, to_email=DIRECTOR, now=NOW)
+    outbox.enqueue_monthly(db, summary={"month": PERIOD}, to_email=DIRECTOR, now=NOW)
+    result = watchdog.check_heartbeat(db, now=NOW)
+
+    assert result["flush"]["sent"] == 6
+    for delivery, heading in zip(sent, [
+        "Website down", "SEO Monitor incident resolved", "Daily SEO Monitor summary",
+        "Weekly SEO compliance", "Monthly SEO compliance", "SEO Monitor watchdog alert",
+    ], strict=True):
+        assert f"<title>{heading}</title>" in delivery["html"]
+        assert delivery["body"].startswith(heading)
+        assert delivery["email"] == DIRECTOR
+
+
 # ── OPS-13: escaping of remote strings ───────────────────────────────────────
 
 def test_ops13_malicious_title_is_escaped():
@@ -253,9 +375,10 @@ def test_ops13_malicious_title_is_escaped():
         "severity": "warn", "opened_at": "2026-12-01 09:00:00",
         "detail": {"result": {"unverified_team": ["https://x/<script>alert(1)</script>"]}},
     }
-    subject, body = outbox.compose_alert(incident)
-    assert "<script>" not in body
-    assert "&lt;script&gt;" in body
+    message = email_templates.compose_alert(incident)
+    assert "<script>" not in message.html_body
+    assert "&lt;script&gt;" in message.html_body
+    assert "https://x/<script>alert(1)</script>" in message.body
 
 
 def test_blog_shortfall_only_on_missed():
@@ -321,14 +444,14 @@ def test_compose_weekly_content_and_escaping():
                            "status": "open", "opened_at": "2026-11-30 08:00:00"}],
         }],
     }
-    subject, body = outbox.compose_weekly(summary)
-    assert "Weekly" in subject and "2026-W49" in subject
-    assert "target 4" in body and "verified 2" in body and "team-logged 3" in body
-    assert "pending" in body and "lead@client.test" in body
-    assert "website_down" in body
+    message = email_templates.compose_weekly(summary)
+    assert "Weekly" in message.subject and "2026-W49" in message.subject
+    assert "Target — 4" in message.body and "Verified live — 2" in message.body and "Logged by team — 3" in message.body
+    assert "Report delivery — Pending" in message.body and "lead@client.test" in message.body
+    assert "Open incident — Website down" in message.body
     # OPS-13: a malicious blog title never renders as markup.
-    assert "<script>" not in body
-    assert "&lt;script&gt;" in body
+    assert "<script>" not in message.html_body
+    assert "&lt;script&gt;" in message.html_body
 
 
 def test_compose_monthly_shows_pending_and_escapes():
@@ -342,17 +465,17 @@ def test_compose_monthly_shows_pending_and_escapes():
                         "due_at": "2026-12-05 18:00:00", "missing": [], "failed": []},
         }],
     }
-    subject, body = outbox.compose_monthly(summary)
-    assert "Monthly" in subject and "2026-11" in subject
-    assert "target 4" in body and "[missed]" in body
-    assert "pending" in body and "due 2026-12-05 18:00:00" in body  # pending shown as pending
-    assert "<b>" not in body
-    assert "&lt;b&gt;" in body
+    message = email_templates.compose_monthly(summary)
+    assert "Monthly" in message.subject and "2026-11" in message.subject
+    assert "Target — 4" in message.body and "Blog commitment — Missed" in message.body
+    assert "Report delivery — Pending" in message.body and "Report deadline — 2026-12-05 18:00:00" in message.body
+    assert "<b>" not in message.html_body
+    assert "&lt;b&gt;" in message.html_body
 
 
 def test_compose_weekly_empty_projects():
-    subject, body = outbox.compose_weekly({"week": "2026-W49", "period": "2026-12", "projects": []})
-    assert "No eligible projects." in body
+    message = email_templates.compose_weekly({"week": "2026-W49", "period": "2026-12", "projects": []})
+    assert "No eligible projects." in message.body
 
 
 # ── Weekly / monthly dedupe (once per period across many ticks) ──────────────
