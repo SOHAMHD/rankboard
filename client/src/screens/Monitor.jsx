@@ -658,7 +658,7 @@ function ProjectDrawer({ projectId, projectName, month, user, onClose, onChanged
 }
 
 // ── project picker (Super Admin) ─────────────────────────────────────────────
-function ProjectPicker({ onClose, onPick }) {
+function ProjectPicker({ onClose, onPick, configuredIds }) {
   const [projects, setProjects] = useState(null);
   const [error, setError] = useState(null);
 
@@ -666,26 +666,44 @@ function ProjectPicker({ onClose, onPick }) {
     api("/projects").then((d) => setProjects(d.projects || [])).catch((err) => setError(err.message));
   }, []);
 
+  const configured = configuredIds || new Set();
+  // Not-yet-configured projects first, already-configured ones (tagged) at the
+  // bottom — so the list reads as "what can I add" rather than a flat dump.
+  const ordered = (projects || []).slice().sort((a, b) => {
+    const ac = configured.has(a.id) ? 1 : 0;
+    const bc = configured.has(b.id) ? 1 : 0;
+    return ac - bc || String(a.name).localeCompare(String(b.name));
+  });
+  const newCount = ordered.filter((p) => !configured.has(p.id)).length;
+
   return (
     <Modal title="Configure a project" onClose={onClose} wide>
       <p className="text-sm text-stone-500 -mt-0.5 mb-4">
-        Pick a project to open its Monitor settings. It will appear on the Overview once Monitoring is enabled for it.
+        Pick a project to open its Monitor settings. Projects already added to the Monitor are marked “Configured”; pick one to edit it.
       </p>
       <ErrorNote>{error}</ErrorNote>
       {!projects && !error && <div className="py-8 flex justify-center"><LoaderCircle size={18} className="text-orange-600 animate-spin" /></div>}
       {projects && (
         <div className="max-h-72 overflow-y-auto divide-y divide-stone-100 border border-stone-200 rounded-lg">
-          {projects.map((p) => (
-            <button
-              key={p.id}
-              onClick={() => onPick(p)}
-              className="w-full text-left px-3 py-2.5 hover:bg-stone-50 transition-colors flex items-center justify-between"
-            >
-              <span className="text-sm text-stone-800">{p.name}</span>
-              <Settings size={14} className="text-stone-400" />
-            </button>
-          ))}
+          {ordered.map((p) => {
+            const isConfigured = configured.has(p.id);
+            return (
+              <button
+                key={p.id}
+                onClick={() => onPick(p)}
+                className="w-full text-left px-3 py-2.5 hover:bg-stone-50 transition-colors flex items-center justify-between gap-3"
+              >
+                <span className={`text-sm ${isConfigured ? "text-stone-400" : "text-stone-800"}`}>{p.name}</span>
+                {isConfigured
+                  ? <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-stone-100 text-stone-500 whitespace-nowrap">Configured</span>
+                  : <Settings size={14} className="text-stone-400 flex-none" />}
+              </button>
+            );
+          })}
           {projects.length === 0 && <p className="px-3 py-6 text-sm text-stone-400 text-center">No projects yet.</p>}
+          {projects.length > 0 && newCount === 0 && (
+            <p className="px-3 py-3 text-xs text-stone-400 text-center">All projects are already configured.</p>
+          )}
         </div>
       )}
     </Modal>
@@ -1081,6 +1099,7 @@ export function MonitorView({ user, onBack, onLogout }) {
       )}
       {picking && (
         <ProjectPicker
+          configuredIds={new Set((summary?.projects || []).map((p) => p.project_id))}
           onClose={() => setPicking(false)}
           onPick={(p) => { setPicking(false); setOpen({ id: p.id, name: p.name }); }}
         />

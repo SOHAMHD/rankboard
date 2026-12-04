@@ -68,6 +68,34 @@ def test_web07_404_fail():
     assert _status(obs, "http_status") == "fail"
 
 
+# ── WEB-06: blocked/rate-limited 4xx is 'warn' (not a confirmed outage) ──────
+
+@pytest.mark.parametrize("code", [401, 403, 408, 429, 451])
+def test_web06_blocked_or_limited_4xx_is_warn_not_fail(code):
+    # Bot protection / WAF / rate limit: the Monitor was blocked or throttled,
+    # which is NOT a confirmed outage (real users still reach the site).
+    obs = website.classify(
+        _result(http_status=code, latency_ms=80, final_url="https://x.example/"),
+        now=NOW, thresholds=THRESHOLDS)
+    assert _status(obs, "http_status") == "warn"
+    ev = _only(obs, "http_status")[0][2]
+    assert ev["blocked_or_limited"] is True
+    assert ev["http_status"] == code
+    # Evidence records it as blocked/limited and explicitly not an outage.
+    assert "blocked/limited" in ev["reason"]
+    assert "not a confirmed outage" in ev["reason"]
+
+
+@pytest.mark.parametrize("code", [400, 404, 410, 500, 502, 503])
+def test_web06_genuine_errors_still_fail(code):
+    # A real client/server error (404/410) or any 5xx remains a fail.
+    obs = website.classify(
+        _result(http_status=code, latency_ms=80, final_url="https://x.example/"),
+        now=NOW, thresholds=THRESHOLDS)
+    assert _status(obs, "http_status") == "fail"
+    assert "blocked_or_limited" not in _only(obs, "http_status")[0][2]
+
+
 @pytest.mark.parametrize("outcome", ["timeout", "unreachable"])
 def test_web09_timeout_unreachable_fail(outcome):
     obs = website.classify(

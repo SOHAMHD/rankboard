@@ -35,6 +35,13 @@ _DEFAULT_THRESHOLDS = {"slow_ms": 3000, "tls_warn_days": 30, "tls_crit_days": 7}
 #: the fetch_core default (~5s).
 _DEFAULT_REQUEST_TIMEOUT_S = 20
 
+#: 4xx codes that mean "access blocked or rate-limited", NOT a confirmed outage
+#: (WEB-06): bot protection / WAF (401, 403, 451), a too-many-requests throttle
+#: (429), or a request-timeout the server itself returned (408). A real user with
+#: a browser typically still reaches these sites, so they classify as 'warn' and
+#: never open a website_down incident — unlike a genuine 404/410 or any 5xx.
+_BLOCKED_OR_LIMITED_CODES = frozenset({401, 403, 408, 429, 451})
+
 #: Retry-before-confirming-failure (WEB-05): a transient timeout/unreachable/5xx
 #: is retried with a short backoff before the FINAL classification, so a blip that
 #: clears on a later attempt never opens a critical incident. Two retries → three
@@ -143,7 +150,18 @@ def classify(fetch_result, *, now: datetime, thresholds: dict) -> list[tuple]:
                 out.append(("http_status", "warn", evidence))
             else:
                 out.append(("http_status", "ok", evidence))
+        elif code is not None and code in _BLOCKED_OR_LIMITED_CODES:
+            # Bot protection / WAF / rate limit (WEB-06): the fetcher was blocked
+            # or throttled, which is NOT a confirmed outage — real users with a
+            # browser usually still reach the site. 'warn', so no website_down
+            # incident opens.
+            evidence["blocked_or_limited"] = True
+            evidence["reason"] = (
+                f"access blocked/limited (HTTP {code}) — likely bot protection, "
+                "WAF or rate limit; not a confirmed outage")
+            out.append(("http_status", "warn", evidence))
         elif code is not None and code >= 400:
+            # A genuine client/server error (404, 410, any 5xx): a real fail.
             out.append(("http_status", "fail", evidence))
         else:
             # A 1xx/3xx that ended the chain without a usable redirect: unexpected.
