@@ -15,6 +15,9 @@ const AdminPanelView = lazy(() =>
 const EmailLogView = lazy(() =>
   import("./screens/EmailLog.jsx").then((m) => ({ default: m.EmailLogView }))
 );
+const MonitorView = lazy(() =>
+  import("./screens/Monitor.jsx").then((m) => ({ default: m.MonitorView }))
+);
 
 function FullScreenLoader() {
   return (
@@ -225,12 +228,24 @@ export default function App() {
     );
   }
 
+  // Internal SEO Monitor. Second gate only: the API refuses non-admins and is
+  // unmounted entirely when MONITOR_ENABLED is off (the screen then shows a
+  // "turned off" panel). Gating here just avoids drawing a dead nav target.
+  if (view === "monitor" && ["Super Admin", "Admin"].includes(user.role)) {
+    return (
+      <Suspense fallback={<FullScreenLoader />}>
+        <MonitorView user={user} onBack={() => setView("projects")} onLogout={logout} />
+      </Suspense>
+    );
+  }
+
   return (
     <ProjectsView
       user={user}
       onOpenProject={setOpenProjectId}
       onPeople={() => setView("people")}
       onEmailLog={() => setView("emailLog")}
+      onMonitor={() => setView("monitor")}
       onLogout={logout}
     />
   );

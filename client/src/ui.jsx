@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Eye, KeyRound, LoaderCircle, LogOut, Mail, MailCheck, Trash2, Users, X } from "lucide-react";
+import { Activity, Eye, KeyRound, LoaderCircle, LogOut, Mail, MailCheck, Trash2, Users, X } from "lucide-react";
 import { api, setToken } from "./api";
 
 export const ROLES = ["Super Admin", "Admin", "Team", "Client"];
@@ -100,7 +100,7 @@ export const BTN_GHOST =
 
 export const can = (user, action) => !!user?.permissions?.[action];
 
-export function TopBar({ user, onLogout, onPeople, onEmailLog, onHome }) {
+export function TopBar({ user, onLogout, onPeople, onEmailLog, onMonitor, onHome }) {
   const [showPw, setShowPw] = useState(false);
   return (
     <>
@@ -155,6 +155,15 @@ export function TopBar({ user, onLogout, onPeople, onEmailLog, onHome }) {
               className="inline-flex items-center gap-1.5 text-sm font-medium text-stone-600 hover:text-stone-900 px-2.5 py-1.5 rounded-lg hover:bg-stone-100 transition-colors"
             >
               <MailCheck size={15} /> Email Log
+            </button>
+          )}
+          {onMonitor && ["Super Admin", "Admin"].includes(user.role) && (
+            <button
+              onClick={onMonitor}
+              title="Internal SEO Monitor — website, blog and report health"
+              className="inline-flex items-center gap-1.5 text-sm font-medium text-stone-600 hover:text-stone-900 px-2.5 py-1.5 rounded-lg hover:bg-stone-100 transition-colors"
+            >
+              <Activity size={15} /> Monitor
             </button>
           )}
           <span className="text-sm text-stone-600 hidden sm:inline">{user.name}</span>

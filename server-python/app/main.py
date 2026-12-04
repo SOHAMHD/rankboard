@@ -218,3 +218,13 @@ app.include_router(posts.router, prefix="/api/projects", tags=["posts"])
 app.include_router(reports.router, prefix="/api/reports", tags=["reports"])
 app.include_router(email_log.router, prefix="/api/email-log", tags=["email-log"])
 app.include_router(webhooks.router, prefix="/api/webhooks", tags=["webhooks"])
+
+# SEO Monitor (internal). Mounted only when the feature is switched on; with
+# MONITOR_ENABLED off the router is never added, so /api/monitor/* returns 404
+# and no Monitor router code is imported or run.
+from .monitor.config import MONITOR_ENABLED  # noqa: E402
+
+if MONITOR_ENABLED:
+    from .routers import monitor as monitor_router  # noqa: E402
+
+    app.include_router(monitor_router.router, prefix="/api/monitor", tags=["monitor"])

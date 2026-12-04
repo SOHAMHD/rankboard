@@ -100,7 +100,11 @@ DELIVERED_STATUSES = ("delivered", "opened", "clicked", "complaint", "unsubscrib
 PROBLEM_STATUSES = ("bounced", "failed", "complaint")
 PENDING_STATUSES = ("queued", "outbox", "sent", "deferred")
 
-CATEGORIES = ("report", "invite", "password_code", "login_code", "other")
+# 'monitor' is internal SEO-Monitor mail (Director digests, critical alerts). It
+# is a first-class, filterable category, but the Email Log and its stats hide it
+# by default — see routers/email_log._filters — so the Super Admin's "what did we
+# send clients" view stays clean. It carries no secret, so redaction ignores it.
+CATEGORIES = ("report", "invite", "password_code", "login_code", "other", "monitor")
 
 _TRACK_PREFIX = "email_log_id:"
 

@@ -7,7 +7,7 @@ import { useToast } from "../toast.jsx";
 import { TopBar, Modal, ConfirmModal, ErrorNote, Toggle, can, INPUT_CLS, BTN_PRIMARY } from "../ui";
 import ProjectRecipients from "../lib/ProjectRecipients";
 
-export function ProjectsView({ user, onOpenProject, onPeople, onEmailLog, onLogout }) {
+export function ProjectsView({ user, onOpenProject, onPeople, onEmailLog, onMonitor, onLogout }) {
   const [projects, setProjects] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -62,7 +62,7 @@ export function ProjectsView({ user, onOpenProject, onPeople, onEmailLog, onLogo
 
   return (
     <div className="min-h-screen bg-stone-100">
-      <TopBar user={user} onLogout={onLogout} onPeople={onPeople} onEmailLog={onEmailLog} />
+      <TopBar user={user} onLogout={onLogout} onPeople={onPeople} onEmailLog={onEmailLog} onMonitor={onMonitor} />
 
       <main className="max-w-5xl mx-auto px-4 sm:px-6 py-8 sm:py-10">
         <div className="flex flex-wrap items-end justify-between gap-4 mb-6">

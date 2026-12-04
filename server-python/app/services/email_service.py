@@ -218,7 +218,7 @@ def _send_via_brevo(*, email, subject: str, body: str, html: str | None = None,
 def _deliver(db: sqlite3.Connection, *, email, subject: str, body: str,
              html: str | None = None, attachments=None, cc=None,
              category: str = "other", project_id: int | None = None,
-             sent_by: int | None = None) -> dict:
+             sent_by: int | None = None, report_version_id: int | None = None) -> dict:
     """Send one message and record it, then keep recording what happens to it.
 
     The `emails` row is written *before* the provider call, not after. It has to
@@ -244,11 +244,11 @@ def _deliver(db: sqlite3.Connection, *, email, subject: str, body: str,
     cur = db.execute(
         """INSERT INTO emails (to_email, cc_email, subject, body, html_body,
                                category, status, provider, attachment_count,
-                               project_id, sent_by)
-           VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)""",
+                               project_id, sent_by, report_version_id)
+           VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)""",
         (to_logged, cc_logged, subject, stored_body, stored_html, category,
          "smtp" if SMTP_HOST else ("brevo" if BREVO_API_KEY else "outbox"),
-         len(attachments or []), project_id, sent_by),
+         len(attachments or []), project_id, sent_by, report_version_id),
     )
     email_id = cur.lastrowid
 
@@ -369,6 +369,7 @@ def send_report_email(
     cc=None,
     project_id: int | None = None,
     sent_by: int | None = None,
+    report_version_id: int | None = None,
 ) -> dict:
     """Send one report email. `email` may be a single address or a list.
 
@@ -392,6 +393,7 @@ def send_report_email(
         category="report",
         project_id=project_id,
         sent_by=sent_by,
+        report_version_id=report_version_id,
     )
 
 

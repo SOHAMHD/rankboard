@@ -521,6 +521,8 @@ def send_report(
                 # emails aren't tied to a project.
                 project_id=version["projectId"],
                 sent_by=user["id"],
+                # Correlation key for the Monitor's report-delivery check.
+                report_version_id=version_id,
             )
             deliveries.append(outcome["delivery"])
 

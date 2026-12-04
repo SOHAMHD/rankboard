@@ -105,6 +105,14 @@ def _filters(q: str | None, status: str | None, category: str | None, days: int)
         where.append("e.category = ?")
         params.append(category)
 
+    # Internal Monitor mail is hidden from the Email Log and its stats by default;
+    # it only appears when explicitly filtered to category='monitor'. One clause,
+    # built here, so the list, its COUNT(*) OVER (), and the /stats queries — all
+    # of which share this WHERE — inherit the exclusion. The literal is a module
+    # constant, not request data, so interpolating it is safe (same as _in_list).
+    if category != "monitor":
+        where.append("e.category <> 'monitor'")
+
     if q:
         # Wildcards go in the parameter, never in the SQL string: a literal %
         # in the statement collides with psycopg's own %s placeholders.
