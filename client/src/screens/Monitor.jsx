@@ -741,6 +741,16 @@ export function MonitorView({ user, onBack, onLogout }) {
 
   useEffect(() => { loadSummary(); }, [loadSummary]);
 
+  // Auto-refresh so the dashboard reflects the latest cron tick without a manual
+  // reload. The tick runs every 15 min; polling every 60s surfaces new data
+  // within a minute. Skips when the browser tab is hidden to avoid idle calls.
+  useEffect(() => {
+    const id = setInterval(() => {
+      if (document.visibilityState === "visible") loadSummary();
+    }, 60000);
+    return () => clearInterval(id);
+  }, [loadSummary]);
+
   // Offer only months that actually have data, falling back to the last 12.
   useEffect(() => {
     api("/monitor/months")
