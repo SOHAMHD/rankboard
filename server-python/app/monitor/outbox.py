@@ -28,26 +28,18 @@ Remote-derived strings (URLs, titles, reasons) are html.escape'd in composed
 bodies so a malicious blog title can never render as markup (OPS-13).
 """
 
-import html
 import json
 import logging
 import sqlite3
 from datetime import datetime, timezone
 
-from . import config as mcfg
+from . import config as mcfg, email_templates
 from ..services import email_service
 
 logger = logging.getLogger(__name__)
 
 #: Default severities, overridable from monitor_settings.config['severity'].
 _DEFAULT_SEVERITY = {"website_down": "critical", "report_late": "warn", "blog_shortfall": "warn"}
-
-_KIND_TITLE = {
-    "website_down": "Website down",
-    "blog_shortfall": "Blog shortfall",
-    "report_late": "Report delivery late",
-}
-
 
 def _now_str(now: datetime) -> str:
     return now.strftime("%Y-%m-%d %H:%M:%S")
@@ -78,7 +70,7 @@ def detect_active_conditions(db: sqlite3.Connection, *, project_id: int,
     if obs is not None and obs["status"] == "fail":
         conditions["website_down"] = {
             "severity": severity["website_down"],
-            "detail": {"observed_at": obs["observed_at"], "evidence": obs["evidence"]},
+            "detail": {"observed_at": obs["observed_at"], "evidence": _json_object(obs["evidence"])},
         }
 
     blog = db.execute(
@@ -89,7 +81,7 @@ def detect_active_conditions(db: sqlite3.Connection, *, project_id: int,
     if blog is not None and blog["status"] == "missed":
         conditions["blog_shortfall"] = {
             "severity": severity["blog_shortfall"],
-            "detail": {"period_key": period_key, "result": blog["detail"]},
+            "detail": {"period_key": period_key, "result": _json_object(blog["detail"])},
         }
 
     report = db.execute(
@@ -101,7 +93,7 @@ def detect_active_conditions(db: sqlite3.Connection, *, project_id: int,
         conditions["report_late"] = {
             "severity": severity["report_late"],
             "detail": {"period_key": period_key, "status": report["status"],
-                       "result": report["detail"]},
+                       "result": _json_object(report["detail"])},
         }
 
     return conditions
@@ -170,201 +162,16 @@ def resolve(db, *, incident_id, now) -> None:
 
 # ── Outbox enqueue (dedupe) ──────────────────────────────────────────────────
 
-def enqueue(db, *, dedupe_key, project_id, to_email, subject, body) -> bool:
+def enqueue(db, *, dedupe_key, project_id, to_email, message: email_templates.MonitorEmail) -> bool:
     """Queue one pending Director message; a duplicate dedupe_key is a no-op.
     Returns True if a new row was written."""
     cur = db.execute(
-        "INSERT INTO monitor_outbox (dedupe_key, project_id, to_email, subject, body, status)"
-        " VALUES (?, ?, ?, ?, ?, 'pending')"
+        "INSERT INTO monitor_outbox (dedupe_key, project_id, to_email, subject, body, html_body, status)"
+        " VALUES (?, ?, ?, ?, ?, ?, 'pending')"
         " ON CONFLICT (dedupe_key) DO NOTHING",
-        (dedupe_key, project_id, to_email, subject, body),
+        (dedupe_key, project_id, to_email, message.subject, message.body, message.html_body),
     )
     return cur.lastrowid is not None
-
-
-# ── Composition (pure; remote strings escaped) ───────────────────────────────
-
-def _render_detail(detail, indent: int = 0) -> list[str]:
-    pad = "  " * indent
-    lines: list[str] = []
-    if isinstance(detail, dict):
-        for key, value in detail.items():
-            if isinstance(value, (dict, list)):
-                lines.append(f"{pad}{html.escape(str(key))}:")
-                lines += _render_detail(value, indent + 1)
-            else:
-                lines.append(f"{pad}{html.escape(str(key))}: {html.escape(str(value))}")
-    elif isinstance(detail, list):
-        for item in detail:
-            if isinstance(item, (dict, list)):
-                lines += _render_detail(item, indent + 1)
-            else:
-                lines.append(f"{pad}- {html.escape(str(item))}")
-    else:
-        lines.append(f"{pad}{html.escape(str(detail))}")
-    return lines
-
-
-def _project_label(incident) -> str:
-    return incident.get("project_name") or f"project {incident.get('project_id')}"
-
-
-def compose_alert(incident) -> tuple[str, str]:
-    kind = incident["kind"]
-    title = _KIND_TITLE.get(kind, kind.replace("_", " "))
-    label = _project_label(incident)
-    subject = f"[Monitor] {title}: {label}"
-    body = "\n".join([
-        f"Monitor alert — {title}",
-        f"Project: {label}",
-        f"Severity: {incident.get('severity')}",
-        f"Opened: {incident.get('opened_at')}",
-        "",
-        "Details:",
-        *_render_detail(incident.get("detail") or {}),
-        "",
-        "— SEO Monitor (internal)",
-    ])
-    return subject, body
-
-
-def compose_recovery(incident) -> tuple[str, str]:
-    kind = incident["kind"]
-    title = _KIND_TITLE.get(kind, kind.replace("_", " "))
-    label = _project_label(incident)
-    subject = f"[Monitor] Resolved — {title}: {label}"
-    body = "\n".join([
-        f"Monitor recovery — {title}",
-        f"Project: {label}",
-        f"Resolved: {incident.get('resolved_at')}",
-        "",
-        "Details:",
-        *_render_detail(incident.get("detail") or {}),
-        "",
-        "— SEO Monitor (internal)",
-    ])
-    return subject, body
-
-
-def compose_daily(summary) -> tuple[str, str]:
-    date = summary.get("date") if isinstance(summary, dict) else None
-    subject = f"[Monitor] Daily summary — {date}"
-    body = "\n".join([
-        f"SEO Monitor daily summary — {date}",
-        "",
-        *_render_detail(summary or {}),
-        "",
-        "— SEO Monitor (internal)",
-    ])
-    return subject, body
-
-
-# ── Weekly / monthly compliance composers (pure; remote strings escaped) ──────
-
-def _esc(value) -> str:
-    return html.escape(str(value))
-
-
-def _compose_project_block(project) -> list[str]:
-    """Per-project compliance lines for the weekly/monthly digest.
-
-    Every remote-derived string (project name, blog URLs, recipient addresses,
-    report reasons) is html.escape'd so a malicious value can never render as
-    markup (OPS-13).
-    """
-    project = project or {}
-    name = project.get("project_name") or f"project {project.get('project_id')}"
-    lines = [f"• {_esc(name)}"]
-
-    blogs = project.get("blogs")
-    if blogs:
-        lines.append(
-            f"    Blogs — target {blogs.get('target')}, verified "
-            f"{blogs.get('verified')}, team-logged {blogs.get('team')} "
-            f"[{_esc(blogs.get('status'))}]"
-        )
-        unverified = blogs.get("unverified_team") or []
-        if unverified:
-            lines.append("    Team-vs-verified exceptions (logged, not found live):")
-            lines += [f"      - {_esc(url)}" for url in unverified]
-        missing = blogs.get("missing_from_dashboard") or []
-        if missing:
-            lines.append("    Published live but not logged:")
-            lines += [f"      - {_esc(url)}" for url in missing]
-
-    reports = project.get("reports")
-    if reports:
-        line = f"    Report delivery — {_esc(reports.get('status'))}"
-        if reports.get("due_at"):
-            line += f" (due {_esc(reports.get('due_at'))})"
-        lines.append(line)
-        if reports.get("reason"):
-            lines.append(f"      reason: {_esc(reports.get('reason'))}")
-        for key in ("missing", "failed"):
-            vals = reports.get(key) or []
-            if vals:
-                lines.append(f"      {key}: " + ", ".join(_esc(v) for v in vals))
-
-    incidents = project.get("incidents") or []
-    if incidents:
-        lines.append("    Incidents (recurring / still open):")
-        for inc in incidents:
-            lines.append(
-                f"      - {_esc(inc.get('kind'))} "
-                f"[{_esc(inc.get('severity'))}/{_esc(inc.get('status'))}] "
-                f"opened {_esc(inc.get('opened_at'))}"
-            )
-
-    if not (blogs or reports or incidents):
-        lines.append("    No compliance exceptions.")
-    return lines
-
-
-def compose_weekly(summary) -> tuple[str, str]:
-    """Weekly (Monday) compliance summary. Pure.
-
-    Per project: month-to-date blog target vs verified counts, team-vs-verified
-    reconciliation exceptions, report-delivery exceptions, and recurring/still-open
-    incidents for the week.
-    """
-    summary = summary if isinstance(summary, dict) else {}
-    week = summary.get("week")
-    period = summary.get("period")
-    subject = f"[Monitor] Weekly compliance — {week}"
-    lines = [
-        f"SEO Monitor weekly compliance summary — {week}",
-        f"Month-to-date period: {period}",
-        "",
-    ]
-    projects = summary.get("projects") or []
-    if not projects:
-        lines.append("No eligible projects.")
-    for project in projects:
-        lines += _compose_project_block(project)
-    lines += ["", "— SEO Monitor (internal)"]
-    return subject, "\n".join(lines)
-
-
-def compose_monthly(summary) -> tuple[str, str]:
-    """Monthly (1st) compliance summary for the PREVIOUS month. Pure.
-
-    Per project: the closed month's blog commitment vs verification with
-    exceptions, and report deadlines (a report still awaited is shown as pending).
-    """
-    summary = summary if isinstance(summary, dict) else {}
-    month = summary.get("month")
-    subject = f"[Monitor] Monthly compliance — {month}"
-    lines = [
-        f"SEO Monitor monthly compliance summary — {month}",
-        "",
-    ]
-    projects = summary.get("projects") or []
-    if not projects:
-        lines.append("No eligible projects.")
-    for project in projects:
-        lines += _compose_project_block(project)
-    lines += ["", "— SEO Monitor (internal)"]
-    return subject, "\n".join(lines)
 
 
 # ── Cadence helpers (pure) ────────────────────────────────────────────────────
@@ -416,13 +223,13 @@ def process_incidents(db, *, project_id, period_key, now, project_name=None,
             _, opened_at = open_or_update(db, project_id=project_id, kind=kind,
                                           severity=cond["severity"], detail=cond["detail"], now=now)
             summary["opened"].append(kind)
-            subject, body = compose_alert({
+            message = email_templates.compose_alert({
                 "kind": kind, "project_id": project_id, "project_name": project_name,
                 "severity": cond["severity"], "opened_at": opened_at, "detail": cond["detail"],
             })
             dedupe_key = f"incident:{kind}:{project_id}:{opened_at[:10]}"
             if enqueue(db, dedupe_key=dedupe_key, project_id=project_id,
-                       to_email=to_email, subject=subject, body=body):
+                       to_email=to_email, message=message):
                 summary["enqueued"].append(dedupe_key)
 
         elif transition == "ongoing":
@@ -436,49 +243,77 @@ def process_incidents(db, *, project_id, period_key, now, project_name=None,
             resolve(db, incident_id=row["id"], now=now)
             summary["resolved"].append(kind)
             resolved_at = _now_str(now)
-            subject, body = compose_recovery({
+            message = email_templates.compose_recovery({
                 "kind": kind, "project_id": project_id, "project_name": project_name,
-                "resolved_at": resolved_at, "detail": _coerce_detail(row["detail"]),
+                "resolved_at": resolved_at,
             })
             dedupe_key = f"recovery:{kind}:{project_id}:{resolved_at[:10]}"
             if enqueue(db, dedupe_key=dedupe_key, project_id=project_id,
-                       to_email=to_email, subject=subject, body=body):
+                       to_email=to_email, message=message):
                 summary["enqueued"].append(dedupe_key)
 
     return summary
 
 
 def enqueue_daily(db, *, summary, to_email, now) -> bool:
-    subject, body = compose_daily(summary)
     dedupe_key = f"daily:{now.strftime('%Y-%m-%d')}"
     return enqueue(db, dedupe_key=dedupe_key, project_id=None,
-                   to_email=to_email or "", subject=subject, body=body)
+                   to_email=to_email or "", message=email_templates.compose_daily(summary))
 
 
 def enqueue_weekly(db, *, summary, to_email, now) -> bool:
     """Queue the weekly digest once per ISO week (dedupe 'weekly:<ISO-year>-W<week>')."""
-    subject, body = compose_weekly(summary)
     iso = now.isocalendar()
     dedupe_key = f"weekly:{iso[0]}-W{iso[1]:02d}"
     return enqueue(db, dedupe_key=dedupe_key, project_id=None,
-                   to_email=to_email or "", subject=subject, body=body)
+                   to_email=to_email or "", message=email_templates.compose_weekly(summary))
 
 
 def enqueue_monthly(db, *, summary, to_email, now) -> bool:
     """Queue the monthly digest once per period (dedupe 'monthly:<prev YYYY-MM>')."""
-    subject, body = compose_monthly(summary)
     dedupe_key = f"monthly:{_prev_month_key(now)}"
     return enqueue(db, dedupe_key=dedupe_key, project_id=None,
-                   to_email=to_email or "", subject=subject, body=body)
+                   to_email=to_email or "", message=email_templates.compose_monthly(summary))
 
 
-def _coerce_detail(detail):
-    if isinstance(detail, (dict, list)):
-        return detail
+def _json_object(value) -> dict:
+    if isinstance(value, dict):
+        return value
     try:
-        return json.loads(detail) if detail else {}
+        parsed = json.loads(value) if value else None
     except (ValueError, TypeError):
         return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _message_for_delivery(db, row) -> email_templates.MonitorEmail:
+    if row["html_body"]:
+        return email_templates.MonitorEmail(row["subject"], row["body"], row["html_body"])
+
+    if row["dedupe_key"].startswith("daily:"):
+        # Rebuild pending pre-template digests from the exact run they describe.
+        run_key = next((line.removeprefix("run_key: ") for line in row["body"].splitlines()
+                        if line.startswith("run_key: ")), None)
+        if run_key:
+            run = db.execute("SELECT summary FROM monitor_runs WHERE run_key = ?", (run_key,)).fetchone()
+            summary = _json_object(run["summary"]) if run else {}
+            if "per_project" in summary:
+                projects = summary["per_project"]
+                if projects:
+                    placeholders = ", ".join("?" for _ in projects)
+                    names = db.execute(
+                        f"SELECT id, name FROM projects WHERE id IN ({placeholders})",
+                        tuple(project["project_id"] for project in projects),
+                    ).fetchall()
+                    by_id = {project["id"]: project["name"] for project in names}
+                    for project in projects:
+                        if not project.get("project_name"):
+                            project["project_name"] = by_id.get(project["project_id"])
+                return email_templates.compose_daily(summary)
+
+    return email_templates.MonitorEmail(
+        row["subject"], row["body"], email_templates.legacy_html(row["subject"], row["body"]),
+    )
 
 
 # ── Send gate ─────────────────────────────────────────────────────────────────
@@ -494,11 +329,26 @@ def flush(db, *, now: datetime | None = None) -> dict:
     result = {"sent": 0, "failed": 0, "skipped": 0}
 
     rows = db.execute(
-        "SELECT id, subject, body, project_id, to_email FROM monitor_outbox"
+        "SELECT id, dedupe_key, subject, body, html_body, project_id FROM monitor_outbox"
         " WHERE status = 'pending' ORDER BY id",
     ).fetchall()
 
     for row in rows:
+        # A tick may have selected a project before a Super Admin disabled it.
+        # Re-read the master switch immediately before sending its queued alert.
+        if row["project_id"] is not None:
+            settings = db.execute(
+                "SELECT enabled FROM monitor_settings WHERE project_id = ?",
+                (row["project_id"],),
+            ).fetchone()
+            if settings is None or not settings["enabled"]:
+                db.execute(
+                    "UPDATE monitor_outbox SET status = 'skipped'"
+                    " WHERE id = ? AND status = 'pending'",
+                    (row["id"],),
+                )
+                result["skipped"] += 1
+                continue
         if not mcfg.MONITOR_SEND_ENABLED:
             result["skipped"] += 1           # dry-run: leave pending
             continue
@@ -509,16 +359,24 @@ def flush(db, *, now: datetime | None = None) -> dict:
             result["skipped"] += 1           # leave pending, reason logged
             continue
         try:
+            message = _message_for_delivery(db, row)
             sent = email_service._deliver(
-                db, email=director, subject=row["subject"], body=row["body"],
-                html=None, category="monitor", project_id=row["project_id"],
+                db, email=director, subject=message.subject, body=message.body,
+                html=message.html_body, category="monitor", project_id=row["project_id"],
             )
         except Exception:                    # noqa: BLE001 — reconcile before any retry
             logger.exception("Monitor send failed for outbox row %s", row["id"])
             db.execute("UPDATE monitor_outbox SET status = 'failed' WHERE id = ?", (row["id"],))
             result["failed"] += 1
             continue
-        email_id = sent.get("id") if isinstance(sent, dict) else None
+        email_id = sent.get("id")
+        if sent.get("delivery") != "sent":
+            db.execute(
+                "UPDATE monitor_outbox SET status = 'failed', email_id = ? WHERE id = ?",
+                (email_id, row["id"]),
+            )
+            result["failed"] += 1
+            continue
         db.execute(
             "UPDATE monitor_outbox SET status = 'sent', sent_at = ?, email_id = ? WHERE id = ?",
             (now_s, email_id, row["id"]),

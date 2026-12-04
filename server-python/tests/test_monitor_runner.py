@@ -66,11 +66,13 @@ class _FakeDB:
             return _Cur(many=rows)
 
         if u.startswith("INSERT INTO MONITOR_OUTBOX"):
-            dk = p[0]
+            dk, project_id, to_email, subject, body, html_body = p
             if any(o["dedupe_key"] == dk for o in self.outbox):
                 return _Cur(lastrowid=None)
             self._oid += 1
-            self.outbox.append({"id": self._oid, "dedupe_key": dk, "status": "pending"})
+            self.outbox.append({"id": self._oid, "dedupe_key": dk, "project_id": project_id,
+                                "to_email": to_email, "subject": subject, "body": body,
+                                "html_body": html_body, "status": "pending"})
             return _Cur(lastrowid=self._oid)
         if u.startswith("SELECT") and "FROM MONITOR_OUTBOX" in u and "PENDING" in u:
             return _Cur(many=[o for o in self.outbox if o["status"] == "pending"])

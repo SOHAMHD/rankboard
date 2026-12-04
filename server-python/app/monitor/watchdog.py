@@ -8,11 +8,10 @@ those) and, like everything else, only ever mails the Director.
 Run it on its own cron line (see deploy/monitor-cron.md).
 """
 
-import html
 import logging
 from datetime import datetime, timedelta, timezone
 
-from . import config as mcfg, outbox
+from . import config as mcfg, email_templates, outbox
 
 logger = logging.getLogger(__name__)
 
@@ -64,12 +63,9 @@ def check_heartbeat(db, *, now: datetime | None = None, max_age_minutes: int = 6
         return {"status": "ok", "last_run_at": last_at.isoformat() if last_at else None}
 
     logger.warning("Monitor watchdog: %s", reason)
-    subject = "[Monitor] Watchdog alert"
-    body = "\n".join(["SEO Monitor watchdog alert", "", html.escape(reason), "",
-                      "— SEO Monitor (internal)"])
     dedupe_key = f"watchdog:{now.strftime('%Y-%m-%d')}"
     enqueued = outbox.enqueue(db, dedupe_key=dedupe_key, project_id=None,
                               to_email=mcfg.MONITOR_DIRECTOR_EMAIL or "",
-                              subject=subject, body=body)
+                              message=email_templates.compose_watchdog(reason, now))
     flushed = outbox.flush(db, now=now)
     return {"status": "alerted", "reason": reason, "enqueued": enqueued, "flush": flushed}
