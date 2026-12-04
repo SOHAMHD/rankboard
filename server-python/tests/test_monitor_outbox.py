@@ -141,6 +141,32 @@ def _ok_obs(observed_at="2026-12-01 08:30:00"):
     return {"status": "ok", "evidence": {"http_status": 200}, "observed_at": observed_at}
 
 
+def _blocked_obs(code=403, observed_at="2026-12-01 08:00:00"):
+    # What website.classify() now emits for a 401/403/408/429/451 (WEB-06).
+    return {"status": "warn",
+            "evidence": {"http_status": code, "blocked_or_limited": True,
+                         "reason": f"access blocked/limited (HTTP {code}) — likely bot "
+                                   "protection, WAF or rate limit; not a confirmed outage"},
+            "observed_at": observed_at}
+
+
+# ── WEB-06: a blocked/limited (warn) http_status opens no website_down ───────
+
+@pytest.mark.parametrize("code", [401, 403, 429])
+def test_web06_blocked_warn_opens_no_website_down_incident(code):
+    db = _FakeDB(obs=_blocked_obs(code))
+    # Condition detection must not see a website_down for a warn observation.
+    active = outbox.detect_active_conditions(db, project_id=3, period_key=PERIOD)
+    assert "website_down" not in active
+
+    # And the full driver opens no incident and enqueues no Critical alert.
+    s = outbox.process_incidents(db, project_id=3, period_key=PERIOD, now=NOW,
+                                 project_name="Acme", director_email=DIRECTOR)
+    assert s["opened"] == []
+    assert db.incidents == []
+    assert db.outbox == []
+
+
 # ── decide_transitions (pure) ────────────────────────────────────────────────
 
 def test_decide_transitions_opened_ongoing_resolved():

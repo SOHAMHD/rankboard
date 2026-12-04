@@ -67,6 +67,10 @@ def detect_active_conditions(db: sqlite3.Connection, *, project_id: int,
         " ORDER BY observed_at DESC, id DESC LIMIT 1",
         (project_id,),
     ).fetchone()
+    # Only a confirmed 'fail' opens website_down. A 'warn' http_status — a slow
+    # page, a policy/redirect block, OR a blocked/rate-limited 401/403/408/429/451
+    # (bot protection / WAF / throttle, WEB-06) — is NOT a confirmed outage and
+    # deliberately raises no Critical incident.
     if obs is not None and obs["status"] == "fail":
         conditions["website_down"] = {
             "severity": severity["website_down"],

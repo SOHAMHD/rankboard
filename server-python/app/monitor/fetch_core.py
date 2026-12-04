@@ -51,9 +51,15 @@ _ALLOWED_SCHEMES = frozenset({"http", "https"})
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
 
-#: Generic client name on purpose: no user, project, or email detail ever leaves
-#: this process in a header.
-_USER_AGENT = "RankBoardMonitor/1.0 (+internal site monitor)"
+#: A realistic, browser-like User-Agent. Many sites (e.g. Wix / Cloudflare bot
+#: protection) return 403/429 to an obviously-automated agent, so a Mozilla UA
+#: cuts down needless blocks (WEB-06). It is a generic, widely-shared browser
+#: string on purpose: no user, project, or email detail ever leaves this process
+#: in a header. The WEB-06 classification fix is the real correctness guarantee —
+#: some sites block by more than UA — this just reduces how often we hit it.
+_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
 
 _CHUNK = 65536
 
