@@ -395,6 +395,12 @@ ALTER TABLE emails ADD COLUMN IF NOT EXISTS click_count INTEGER NOT NULL DEFAULT
 -- a last_clicked_at would be a column nothing reads.
 ALTER TABLE emails ADD COLUMN IF NOT EXISTS first_clicked_at TEXT;
 
+-- Correlation key for the SEO Monitor's report-delivery check: which report
+-- version a 'report' email delivered. Nullable and ON DELETE SET NULL, so legacy
+-- rows and non-report mail are unaffected and deleting a report version does not
+-- remove its Email Log history. report_version is created earlier in this script.
+ALTER TABLE emails ADD COLUMN IF NOT EXISTS report_version_id INTEGER REFERENCES report_version(id) ON DELETE SET NULL;
+
 -- One-time backfill for rows that predate the columns above. ADD COLUMN fills
 -- every existing row with the default, so without this the whole history reads
 -- "Queued" on the Email Log and the "still in flight" figure counts messages
@@ -460,6 +466,13 @@ CREATE INDEX IF NOT EXISTS idx_emails_sent_at
 CREATE INDEX IF NOT EXISTS idx_emails_project
   ON emails (project_id);
 """
+
+# The SEO Monitor schema lives in its own module so the Monitor layer stays
+# self-contained, and is concatenated here so it is applied by the one existing
+# boot path (init_db), under the same additive, IF-NOT-EXISTS rules as above.
+from .monitor.schema import MONITOR_OPTIONAL_DDL, MONITOR_PG_SCHEMA  # noqa: E402
+
+_PG_SCHEMA = _PG_SCHEMA + MONITOR_PG_SCHEMA
 
 
 #: Applied one statement at a time, each tolerant of failure.
@@ -780,7 +793,7 @@ def init_db() -> None:
                 if statement:
                     raw.execute(statement)
 
-        for statement in _OPTIONAL_DDL:
+        for statement in _OPTIONAL_DDL + MONITOR_OPTIONAL_DDL:
             try:
                 raw.execute(statement)
             except psycopg.Error as exc:

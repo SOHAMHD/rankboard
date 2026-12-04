@@ -1,0 +1,389 @@
+"""Tests for app/monitor/outbox.
+
+A small stateful fake DB enforces the two constraints that matter here — one open
+incident per (project, kind) and the outbox dedupe_key — so OPS-07/08/09 are
+exercised behaviourally, not just by inspecting SQL. email_service._deliver is
+mocked; no network, no real DB.
+"""
+
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from app.monitor import config as mcfg
+from app.monitor import outbox
+
+UTC = timezone.utc
+NOW = datetime(2026, 12, 1, 9, 0, 0, tzinfo=UTC)
+PERIOD = "2026-11"
+DIRECTOR = "director@agency.example"
+
+
+class _Cur:
+    def __init__(self, one=None, many=None, lastrowid=None):
+        self._one = one
+        self._many = many or []
+        self.lastrowid = lastrowid
+
+    def fetchone(self):
+        return self._one
+
+    def fetchall(self):
+        return self._many
+
+
+class _FakeDB:
+    def __init__(self, *, obs=None, blog=None, report=None):
+        self.obs = obs
+        self.blog = blog
+        self.report = report
+        self.incidents = []
+        self.outbox = []
+        self._iid = 0
+        self._oid = 0
+
+    def execute(self, sql, params=()):
+        u = " ".join(sql.split()).upper()
+        p = tuple(params)
+
+        # ── SELECTs ──
+        if "FROM MONITOR_OBSERVATIONS" in u:
+            return _Cur(one=self.obs)
+        if "FROM MONITOR_PERIOD_RESULTS" in u and "'BLOGS'" in u:
+            return _Cur(one=self.blog)
+        if "FROM MONITOR_PERIOD_RESULTS" in u and "'REPORTS'" in u:
+            return _Cur(one=self.report)
+        if u.startswith("SELECT") and "FROM MONITOR_INCIDENTS" in u and "KIND = ?" in u:
+            pid, kind = p
+            for r in self.incidents:
+                if r["project_id"] == pid and r["kind"] == kind and r["status"] == "open":
+                    return _Cur(one=r)
+            return _Cur(one=None)
+        if u.startswith("SELECT") and "FROM MONITOR_INCIDENTS" in u and "STATUS = 'OPEN'" in u:
+            pid = p[0]
+            return _Cur(many=[r for r in self.incidents
+                              if r["project_id"] == pid and r["status"] == "open"])
+        if u.startswith("SELECT") and "FROM MONITOR_OUTBOX" in u and "STATUS = 'PENDING'" in u:
+            return _Cur(many=[r for r in self.outbox if r["status"] == "pending"])
+
+        # ── incident writes ──
+        if u.startswith("INSERT INTO MONITOR_INCIDENTS"):
+            self._iid += 1
+            pid, kind, sev, opened_at, detail = p
+            self.incidents.append({"id": self._iid, "project_id": pid, "kind": kind,
+                                   "severity": sev, "status": "open", "opened_at": opened_at,
+                                   "resolved_at": None, "detail": detail})
+            return _Cur(lastrowid=self._iid)
+        if u.startswith("UPDATE MONITOR_INCIDENTS") and "RESOLVED" in u:
+            resolved_at, iid = p
+            for r in self.incidents:
+                if r["id"] == iid and r["status"] == "open":
+                    r["status"] = "resolved"
+                    r["resolved_at"] = resolved_at
+            return _Cur()
+        if u.startswith("UPDATE MONITOR_INCIDENTS"):
+            detail, iid = p
+            for r in self.incidents:
+                if r["id"] == iid:
+                    r["detail"] = detail
+            return _Cur()
+
+        # ── outbox writes ──
+        if u.startswith("INSERT INTO MONITOR_OUTBOX"):
+            dk, pid, to_email, subject, body = p
+            if any(o["dedupe_key"] == dk for o in self.outbox):
+                return _Cur(lastrowid=None)          # ON CONFLICT DO NOTHING
+            self._oid += 1
+            self.outbox.append({"id": self._oid, "dedupe_key": dk, "project_id": pid,
+                                "to_email": to_email, "subject": subject, "body": body,
+                                "status": "pending", "email_id": None, "sent_at": None})
+            return _Cur(lastrowid=self._oid)
+        if u.startswith("UPDATE MONITOR_OUTBOX") and "FAILED" in u:
+            (oid,) = p
+            for o in self.outbox:
+                if o["id"] == oid:
+                    o["status"] = "failed"
+            return _Cur()
+        if u.startswith("UPDATE MONITOR_OUTBOX"):            # sent
+            sent_at, email_id, oid = p
+            for o in self.outbox:
+                if o["id"] == oid:
+                    o["status"] = "sent"
+                    o["sent_at"] = sent_at
+                    o["email_id"] = email_id
+            return _Cur()
+        return _Cur()
+
+
+def _fail_obs(observed_at="2026-12-01 08:00:00"):
+    return {"status": "fail", "evidence": {"http_status": 503}, "observed_at": observed_at}
+
+
+def _ok_obs(observed_at="2026-12-01 08:30:00"):
+    return {"status": "ok", "evidence": {"http_status": 200}, "observed_at": observed_at}
+
+
+# ── decide_transitions (pure) ────────────────────────────────────────────────
+
+def test_decide_transitions_opened_ongoing_resolved():
+    assert outbox.decide_transitions({"website_down": {}}, set()) == [("website_down", "opened")]
+    assert outbox.decide_transitions({"website_down": {}}, {"website_down"}) == [("website_down", "ongoing")]
+    assert outbox.decide_transitions({}, {"website_down"}) == [("website_down", "resolved")]
+    mixed = outbox.decide_transitions({"website_down": {}}, {"report_late"})
+    assert ("website_down", "opened") in mixed and ("report_late", "resolved") in mixed
+
+
+# ── OPS-07: one alert per open incident ──────────────────────────────────────
+
+def test_ops07_one_alert_per_open_incident():
+    db = _FakeDB(obs=_fail_obs())
+    s1 = outbox.process_incidents(db, project_id=3, period_key=PERIOD, now=NOW,
+                                  project_name="Acme", director_email=DIRECTOR)
+    assert s1["opened"] == ["website_down"]
+    assert len([o for o in db.outbox]) == 1
+
+    s2 = outbox.process_incidents(db, project_id=3, period_key=PERIOD, now=NOW + timedelta(hours=1),
+                                  project_name="Acme", director_email=DIRECTOR)
+    assert s2["ongoing"] == ["website_down"]
+    assert s2["enqueued"] == []
+    assert len(db.outbox) == 1                    # no new alert while it stays open
+
+
+# ── OPS-08: recovery once; later recurrence re-alerts ────────────────────────
+
+def test_ops08_recovery_then_recurrence():
+    db = _FakeDB(obs=_fail_obs())
+    outbox.process_incidents(db, project_id=3, period_key=PERIOD, now=NOW,
+                             project_name="Acme", director_email=DIRECTOR)
+    assert len(db.outbox) == 1                    # initial alert
+
+    # Condition clears -> resolution -> one recovery message.
+    db.obs = _ok_obs()
+    s = outbox.process_incidents(db, project_id=3, period_key=PERIOD, now=NOW + timedelta(hours=2),
+                                 project_name="Acme", director_email=DIRECTOR)
+    assert s["resolved"] == ["website_down"]
+    assert len(db.outbox) == 2
+    assert any(o["dedupe_key"].startswith("recovery:website_down:3:") for o in db.outbox)
+
+    # Re-running while still resolved emits nothing further.
+    outbox.process_incidents(db, project_id=3, period_key=PERIOD, now=NOW + timedelta(hours=3),
+                             project_name="Acme", director_email=DIRECTOR)
+    assert len(db.outbox) == 2
+
+    # Recurrence on a later day -> NEW incident (new opened date) -> new alert.
+    db.obs = _fail_obs(observed_at="2026-12-02 08:00:00")
+    s2 = outbox.process_incidents(db, project_id=3, period_key=PERIOD,
+                                  now=NOW + timedelta(days=1), project_name="Acme",
+                                  director_email=DIRECTOR)
+    assert s2["opened"] == ["website_down"]
+    assert len(db.outbox) == 3
+    assert any(o["dedupe_key"] == "incident:website_down:3:2026-12-02" for o in db.outbox)
+
+
+# ── OPS-09: digest dedupe ────────────────────────────────────────────────────
+
+def test_ops09_daily_dedupe():
+    db = _FakeDB()
+    summary = {"date": "2026-12-01", "projects": 4}
+    assert outbox.enqueue_daily(db, summary=summary, to_email=DIRECTOR, now=NOW) is True
+    assert outbox.enqueue_daily(db, summary=summary, to_email=DIRECTOR, now=NOW) is False
+    assert len([o for o in db.outbox if o["dedupe_key"] == "daily:2026-12-01"]) == 1
+
+
+# ── OPS-11 / OPS-12: send gate ───────────────────────────────────────────────
+
+def test_ops11_dry_run_sends_nothing(monkeypatch):
+    monkeypatch.setattr(mcfg, "MONITOR_SEND_ENABLED", False)
+    monkeypatch.setattr(mcfg, "MONITOR_DIRECTOR_EMAIL", DIRECTOR)
+    called = []
+    monkeypatch.setattr(outbox.email_service, "_deliver",
+                        lambda *a, **k: called.append(k) or {"id": 1, "delivery": "sent"})
+
+    db = _FakeDB(obs=_fail_obs())
+    outbox.process_incidents(db, project_id=3, period_key=PERIOD, now=NOW,
+                             project_name="Acme", director_email=DIRECTOR)
+    res = outbox.flush(db, now=NOW)
+
+    assert called == []                           # _deliver never invoked
+    assert res["sent"] == 0 and res["skipped"] == 1
+    assert all(o["status"] == "pending" for o in db.outbox)
+
+
+def test_ops11_12_flag_on_sends_to_director_only(monkeypatch):
+    monkeypatch.setattr(mcfg, "MONITOR_SEND_ENABLED", True)
+    monkeypatch.setattr(mcfg, "MONITOR_DIRECTOR_EMAIL", DIRECTOR)
+    recipients = []
+
+    def fake_deliver(db, *, email, subject, body, html=None, category=None, project_id=None):
+        recipients.append(email)
+        assert category == "monitor"
+        return {"id": 555, "delivery": "sent"}
+
+    monkeypatch.setattr(outbox.email_service, "_deliver", fake_deliver)
+
+    db = _FakeDB(obs=_fail_obs())
+    outbox.process_incidents(db, project_id=3, period_key=PERIOD, now=NOW,
+                             project_name="Acme", director_email=DIRECTOR)
+    res = outbox.flush(db, now=NOW)
+
+    assert res["sent"] == 1
+    assert recipients == [DIRECTOR]               # OPS-12: only ever the Director
+    row = db.outbox[0]
+    assert row["status"] == "sent" and row["email_id"] == 555
+
+
+def test_flush_unset_director_leaves_pending(monkeypatch):
+    monkeypatch.setattr(mcfg, "MONITOR_SEND_ENABLED", True)
+    monkeypatch.setattr(mcfg, "MONITOR_DIRECTOR_EMAIL", "")
+    monkeypatch.setattr(outbox.email_service, "_deliver",
+                        lambda *a, **k: pytest.fail("must not send without a Director"))
+
+    db = _FakeDB(obs=_fail_obs())
+    outbox.process_incidents(db, project_id=3, period_key=PERIOD, now=NOW, director_email="")
+    res = outbox.flush(db, now=NOW)
+    assert res["sent"] == 0 and res["skipped"] == 1
+    assert db.outbox[0]["status"] == "pending"
+
+
+# ── OPS-13: escaping of remote strings ───────────────────────────────────────
+
+def test_ops13_malicious_title_is_escaped():
+    incident = {
+        "kind": "blog_shortfall", "project_id": 3, "project_name": "Acme",
+        "severity": "warn", "opened_at": "2026-12-01 09:00:00",
+        "detail": {"result": {"unverified_team": ["https://x/<script>alert(1)</script>"]}},
+    }
+    subject, body = outbox.compose_alert(incident)
+    assert "<script>" not in body
+    assert "&lt;script&gt;" in body
+
+
+def test_blog_shortfall_only_on_missed():
+    # 'short' / 'unknown' must NOT raise a blog incident.
+    for status in ("short", "unknown", "met", "not_configured"):
+        db = _FakeDB(blog={"status": status, "detail": {}})
+        s = outbox.process_incidents(db, project_id=3, period_key=PERIOD, now=NOW,
+                                     director_email=DIRECTOR)
+        assert s["opened"] == []
+    db = _FakeDB(blog={"status": "missed", "detail": {"expected": 4, "actual": 1}})
+    s = outbox.process_incidents(db, project_id=3, period_key=PERIOD, now=NOW, director_email=DIRECTOR)
+    assert s["opened"] == ["blog_shortfall"]
+
+
+def test_report_late_only_on_late_or_missed():
+    for status in ("pending", "unknown", "on_time", "not_configured"):
+        db = _FakeDB(report={"status": status, "detail": {}})
+        s = outbox.process_incidents(db, project_id=3, period_key=PERIOD, now=NOW,
+                                     director_email=DIRECTOR)
+        assert s["opened"] == []
+    for status in ("late", "missed"):
+        db = _FakeDB(report={"status": status, "detail": {}})
+        s = outbox.process_incidents(db, project_id=3, period_key=PERIOD, now=NOW,
+                                     director_email=DIRECTOR)
+        assert s["opened"] == ["report_late"]
+
+
+# ── Weekly / monthly cadence helpers (pure) ──────────────────────────────────
+
+# 2026-11-30 is a Monday (ISO 2026-W49); 2026-12-01 is the 1st of the month.
+MONDAY_8 = datetime(2026, 11, 30, 8, 0, 0, tzinfo=UTC)
+FIRST_8 = datetime(2026, 12, 1, 8, 0, 0, tzinfo=UTC)
+
+
+def test_is_weekly_slot_only_monday_after_hour():
+    assert outbox.is_weekly_slot(MONDAY_8) is True
+    assert outbox.is_weekly_slot(MONDAY_8.replace(hour=9)) is True
+    assert outbox.is_weekly_slot(MONDAY_8.replace(hour=7)) is False       # before the hour
+    assert outbox.is_weekly_slot(MONDAY_8 + timedelta(days=1)) is False    # Tuesday
+    assert outbox.is_weekly_slot(datetime(2026, 11, 29, 10, tzinfo=UTC)) is False  # Sunday
+
+
+def test_is_monthly_slot_only_first_after_hour():
+    assert outbox.is_monthly_slot(FIRST_8) is True
+    assert outbox.is_monthly_slot(FIRST_8.replace(hour=9)) is True
+    assert outbox.is_monthly_slot(FIRST_8.replace(hour=7)) is False        # before the hour
+    assert outbox.is_monthly_slot(datetime(2026, 12, 2, 10, tzinfo=UTC)) is False  # 2nd
+
+
+# ── Weekly / monthly composers (pure; remote strings escaped) ────────────────
+
+def test_compose_weekly_content_and_escaping():
+    summary = {
+        "week": "2026-W49", "period": "2026-12",
+        "projects": [{
+            "project_id": 3, "project_name": "Acme",
+            "blogs": {"status": "short", "target": 4, "verified": 2, "team": 3,
+                      "unverified_team": ["https://x/<script>alert(1)</script>"],
+                      "missing_from_dashboard": []},
+            "reports": {"status": "pending", "reason": "awaiting_delivery",
+                        "missing": ["lead@client.test"], "failed": []},
+            "incidents": [{"kind": "website_down", "severity": "critical",
+                           "status": "open", "opened_at": "2026-11-30 08:00:00"}],
+        }],
+    }
+    subject, body = outbox.compose_weekly(summary)
+    assert "Weekly" in subject and "2026-W49" in subject
+    assert "target 4" in body and "verified 2" in body and "team-logged 3" in body
+    assert "pending" in body and "lead@client.test" in body
+    assert "website_down" in body
+    # OPS-13: a malicious blog title never renders as markup.
+    assert "<script>" not in body
+    assert "&lt;script&gt;" in body
+
+
+def test_compose_monthly_shows_pending_and_escapes():
+    summary = {
+        "month": "2026-11",
+        "projects": [{
+            "project_id": 5, "project_name": "<b>Beta</b>",
+            "blogs": {"status": "missed", "target": 4, "verified": 1, "team": 1,
+                      "unverified_team": [], "missing_from_dashboard": []},
+            "reports": {"status": "pending", "reason": "overdue_unconfirmed",
+                        "due_at": "2026-12-05 18:00:00", "missing": [], "failed": []},
+        }],
+    }
+    subject, body = outbox.compose_monthly(summary)
+    assert "Monthly" in subject and "2026-11" in subject
+    assert "target 4" in body and "[missed]" in body
+    assert "pending" in body and "due 2026-12-05 18:00:00" in body  # pending shown as pending
+    assert "<b>" not in body
+    assert "&lt;b&gt;" in body
+
+
+def test_compose_weekly_empty_projects():
+    subject, body = outbox.compose_weekly({"week": "2026-W49", "period": "2026-12", "projects": []})
+    assert "No eligible projects." in body
+
+
+# ── Weekly / monthly dedupe (once per period across many ticks) ──────────────
+
+def test_weekly_dedupe_once_per_iso_week():
+    db = _FakeDB()
+    summary = {"week": "2026-W49", "period": "2026-12", "projects": []}
+    assert outbox.enqueue_weekly(db, summary=summary, to_email=DIRECTOR, now=MONDAY_8) is True
+    # A later tick the same Monday must NOT enqueue a second weekly row.
+    assert outbox.enqueue_weekly(db, summary=summary, to_email=DIRECTOR,
+                                 now=MONDAY_8.replace(minute=15)) is False
+    weekly = [o for o in db.outbox if o["dedupe_key"].startswith("weekly:")]
+    assert len(weekly) == 1
+    assert weekly[0]["dedupe_key"] == "weekly:2026-W49"
+    assert weekly[0]["project_id"] is None
+
+
+def test_monthly_dedupe_once_per_period():
+    db = _FakeDB()
+    summary = {"month": "2026-11", "projects": []}
+    assert outbox.enqueue_monthly(db, summary=summary, to_email=DIRECTOR, now=FIRST_8) is True
+    assert outbox.enqueue_monthly(db, summary=summary, to_email=DIRECTOR,
+                                  now=FIRST_8.replace(minute=30)) is False
+    monthly = [o for o in db.outbox if o["dedupe_key"].startswith("monthly:")]
+    assert len(monthly) == 1
+    assert monthly[0]["dedupe_key"] == "monthly:2026-11"   # previous month of Dec 1
+
+
+def test_monthly_key_previous_month_across_year_boundary():
+    db = _FakeDB()
+    jan1 = datetime(2027, 1, 1, 8, 0, 0, tzinfo=UTC)
+    outbox.enqueue_monthly(db, summary={"month": "2026-12", "projects": []},
+                           to_email=DIRECTOR, now=jan1)
+    assert db.outbox[0]["dedupe_key"] == "monthly:2026-12"  # Jan 1 -> prior December
